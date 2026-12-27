@@ -81,6 +81,28 @@ const TILE_LAYERS: Record<
   },
 };
 
+/**
+ * Leaflet HTML/SVG popup ve divIcon şablonlarında Stored XSS ve markup bozulmasını önler.
+ */
+function escapeMapHtml(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isValidLatLng(lat?: number, lng?: number): lat is number {
+  return (
+    typeof lat === "number" &&
+    typeof lng === "number" &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng)
+  );
+}
+
 export const InteractiveMap: React.FC<InteractiveMapProps> = ({
   mode,
   selectedLat,
@@ -104,7 +126,14 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
   const mapInstanceRef = useRef<L.Map | null>(null);
   const baseTileGroupRef = useRef<L.LayerGroup | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const onSelectInspectionRef = useRef(onSelectInspection);
   const [tileStyle, setTileStyle] = useState<TileLayerStyle>("topo_street");
+
+  useEffect(() => {
+    onSelectInspectionRef.current = onSelectInspection;
+  }, [onSelectInspection]);
+
+  const selectedParcelMetaKey = JSON.stringify(selectedParcelMeta || null);
 
   // Initialize Leaflet Map once
   useEffect(() => {
@@ -119,22 +148,19 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     const baseTileGroup = L.layerGroup().addTo(map);
     const layerGroup = L.layerGroup().addTo(map);
 
-    const initialLayerCfg = TILE_LAYERS.topo_street;
-    L.tileLayer(initialLayerCfg.url, {
-      attribution: initialLayerCfg.attribution,
-      maxZoom: initialLayerCfg.maxZoom,
-    }).addTo(baseTileGroup);
-
     mapInstanceRef.current = map;
     baseTileGroupRef.current = baseTileGroup;
     layerGroupRef.current = layerGroup;
 
     // Fix resize rendering inside tabs
-    setTimeout(() => {
-      map.invalidateSize();
+    const resizeTimer = window.setTimeout(() => {
+      if (mapInstanceRef.current === map) {
+        map.invalidateSize();
+      }
     }, 150);
 
     return () => {
+      window.clearTimeout(resizeTimer);
       map.remove();
       mapInstanceRef.current = null;
       baseTileGroupRef.current = null;
@@ -157,10 +183,11 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     }).addTo(baseTileGroup);
 
     if (cfg.overlayUrls) {
-      cfg.overlayUrls.forEach((oUrl) => {
+      cfg.overlayUrls.forEach((oUrl, idx) => {
         L.tileLayer(oUrl, {
           maxZoom: cfg.maxZoom,
-          pane: "overlayPane",
+          pane: "tilePane",
+          zIndex: 2 + idx,
         }).addTo(baseTileGroup);
       });
     }
@@ -201,7 +228,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
 
         let pLat = p.centerLat;
         let pLng = p.centerLng;
-        if ((!pLat || !pLng) && p.neighborhood) {
+        if ((!isValidLatLng(pLat, pLng)) && p.neighborhood) {
           const resolved = resolveNeighborhoodCoordinates(p.neighborhood);
           if (resolved) {
             pLat = resolved.lat;
@@ -209,8 +236,12 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
           }
         }
 
-        if (p.polygon && p.polygon.length >= 3) {
-          const pPoly = L.polygon(p.polygon, {
+        const safePoly = (p.polygon || []).filter(
+          (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+        );
+
+        if (safePoly.length >= 3) {
+          const pPoly = L.polygon(safePoly, {
             color: strokeColor,
             weight: 3,
             opacity: 0.95,
@@ -227,13 +258,13 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
           pPoly.bindPopup(`
             <div style="min-width:205px;">
               <div style="font-size:10px;font-weight:700;color:${strokeColor};">DOSYADAKİ ${idx + 1}. PARSEL</div>
-              <div style="font-size:14px;font-weight:800;color:#0f172a;margin-top:2px;">📐 ${p.adaNo} Ada / ${p.parselNo} Parsel</div>
-              ${p.neighborhood ? `<div style="font-size:12px;font-weight:600;color:#1e293b;">📍 ${p.neighborhood}</div>` : ""}
-              ${p.nitelik ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Nitelik: <strong>${p.nitelik}</strong></div>` : ""}
-              ${p.yuzolcumuM2 ? `<div style="font-size:12px;color:#059669;font-family:monospace;font-weight:700;margin-top:2px;">Yüzölçümü: ${formatAreaM2(p.yuzolcumuM2)} m²</div>` : ""}
+              <div style="font-size:14px;font-weight:800;color:#0f172a;margin-top:2px;">📐 ${escapeMapHtml(p.adaNo)} Ada / ${escapeMapHtml(p.parselNo)} Parsel</div>
+              ${p.neighborhood ? `<div style="font-size:12px;font-weight:600;color:#1e293b;">📍 ${escapeMapHtml(p.neighborhood)}</div>` : ""}
+              ${p.nitelik ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Nitelik: <strong>${escapeMapHtml(p.nitelik)}</strong></div>` : ""}
+              ${p.yuzolcumuM2 ? `<div style="font-size:12px;color:#059669;font-family:monospace;font-weight:700;margin-top:2px;">Yüzölçümü: ${escapeMapHtml(formatAreaM2(p.yuzolcumuM2))} m²</div>` : ""}
             </div>
           `);
-        } else if (pLat && pLng) {
+        } else if (isValidLatLng(pLat, pLng)) {
           if (!parcelBounds) {
             parcelBounds = L.latLngBounds([
               [pLat, pLng],
@@ -245,7 +276,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         }
 
         // Her parselin/mahallenin merkezine mahalle adı + numaralı parsel etiketi koy
-        if (selectedParcels.length > 1 && pLat && pLng) {
+        if (selectedParcels.length > 1 && isValidLatLng(pLat, pLng)) {
           const shortNeigh = p.neighborhood
             ? p.neighborhood.replace(" Mahallesi", "")
             : "";
@@ -253,7 +284,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
             className: "custom-div-icon",
             html: `
               <div style="background:${strokeColor};color:#ffffff;font-size:10px;font-weight:800;font-family:monospace;padding:2px 6px;border-radius:5px;border:1.5px solid #ffffff;box-shadow:0 2px 6px rgba(0,0,0,0.3);white-space:nowrap;">
-                #${idx + 1}: ${shortNeigh ? `${shortNeigh} ` : ""}${p.adaNo}/${p.parselNo}
+                #${idx + 1}: ${shortNeigh ? `${escapeMapHtml(shortNeigh)} ` : ""}${escapeMapHtml(p.adaNo)}/${escapeMapHtml(p.parselNo)}
               </div>
             `,
             iconSize: [120, 22],
@@ -266,60 +297,65 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         }
       });
     } else if (selectedParcelPolygon && selectedParcelPolygon.length >= 3) {
-      const adaParselBadge =
-        selectedParcelMeta?.adaNo || selectedParcelMeta?.parselNo
-          ? `${selectedParcelMeta.adaNo || "0"} Ada / ${
-              selectedParcelMeta.parselNo || ""
-            } Parsel`
-          : "Seçili Taşınmaz Sınırı";
-      const areaVal =
-        selectedParcelMeta?.yuzolcumuM2 ||
-        calculatePolygonAreaM2(selectedParcelPolygon);
+      const safeSelectedPoly = selectedParcelPolygon.filter(
+        (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+      );
+      if (safeSelectedPoly.length >= 3) {
+        const adaParselBadge =
+          selectedParcelMeta?.adaNo || selectedParcelMeta?.parselNo
+            ? `${selectedParcelMeta.adaNo || "0"} Ada / ${
+                selectedParcelMeta.parselNo || ""
+              } Parsel`
+            : "Seçili Taşınmaz Sınırı";
+        const areaVal =
+          selectedParcelMeta?.yuzolcumuM2 ||
+          calculatePolygonAreaM2(safeSelectedPoly);
 
-      const parcelPoly = L.polygon(selectedParcelPolygon, {
-        color: "#ea580c",
-        weight: 3.5,
-        opacity: 1,
-        fillColor: "#f59e0b",
-        fillOpacity: 0.36,
-      }).addTo(layerGroup);
+        const parcelPoly = L.polygon(safeSelectedPoly, {
+          color: "#ea580c",
+          weight: 3.5,
+          opacity: 1,
+          fillColor: "#f59e0b",
+          fillOpacity: 0.36,
+        }).addTo(layerGroup);
 
-      const polyBounds = parcelPoly.getBounds();
-      if (!parcelBounds) {
-        parcelBounds = polyBounds;
-      } else {
-        (parcelBounds as L.LatLngBounds).extend(polyBounds);
+        const polyBounds = parcelPoly.getBounds();
+        if (!parcelBounds) {
+          parcelBounds = polyBounds;
+        } else {
+          (parcelBounds as L.LatLngBounds).extend(polyBounds);
+        }
+
+        parcelPoly.bindPopup(`
+          <div style="min-width:215px;">
+            <div style="font-size:10px;font-weight:700;color:#b45309;letter-spacing:0.04em;">TKGM KADASTRO TAŞINMAZ SINIRI</div>
+            <div style="font-size:14px;font-weight:800;color:#0f172a;margin-top:2px;">📐 ${escapeMapHtml(adaParselBadge)}</div>
+            ${
+              selectedLabel
+                ? `<div style="font-size:12px;font-weight:600;color:#1e293b;margin-top:2px;">${escapeMapHtml(selectedLabel)}</div>`
+                : ""
+            }
+            ${
+              selectedParcelMeta?.nitelik
+                ? `<div style="font-size:12px;color:#334155;margin-top:2px;">Nitelik: <strong>${escapeMapHtml(selectedParcelMeta.nitelik)}</strong></div>`
+                : ""
+            }
+            ${
+              areaVal > 0
+                ? `<div style="font-size:12px;color:#059669;font-family:monospace;font-weight:700;margin-top:2px;">Yüzölçümü: ${escapeMapHtml(formatAreaM2(areaVal))} m²</div>`
+                : ""
+            }
+            ${
+              selectedParcelMeta?.paftaNo
+                ? `<div style="font-size:11px;color:#64748b;font-family:monospace;margin-top:2px;">Pafta: ${escapeMapHtml(selectedParcelMeta.paftaNo)}</div>`
+                : ""
+            }
+          </div>
+        `);
       }
-
-      parcelPoly.bindPopup(`
-        <div style="min-width:215px;">
-          <div style="font-size:10px;font-weight:700;color:#b45309;letter-spacing:0.04em;">TKGM KADASTRO TAŞINMAZ SINIRI</div>
-          <div style="font-size:14px;font-weight:800;color:#0f172a;margin-top:2px;">📐 ${adaParselBadge}</div>
-          ${
-            selectedLabel
-              ? `<div style="font-size:12px;font-weight:600;color:#1e293b;margin-top:2px;">${selectedLabel}</div>`
-              : ""
-          }
-          ${
-            selectedParcelMeta?.nitelik
-              ? `<div style="font-size:12px;color:#334155;margin-top:2px;">Nitelik: <strong>${selectedParcelMeta.nitelik}</strong></div>`
-              : ""
-          }
-          ${
-            areaVal > 0
-              ? `<div style="font-size:12px;color:#059669;font-family:monospace;font-weight:700;margin-top:2px;">Yüzölçümü: ${formatAreaM2(areaVal)} m²</div>`
-              : ""
-          }
-          ${
-            selectedParcelMeta?.paftaNo
-              ? `<div style="font-size:11px;color:#64748b;font-family:monospace;margin-top:2px;">Pafta: ${selectedParcelMeta.paftaNo}</div>`
-              : ""
-          }
-        </div>
-      `);
     }
 
-    if (selectedLat && selectedLng) {
+    if (isValidLatLng(selectedLat, selectedLng)) {
       const hasAdaParsel = Boolean(
         selectedParcelMeta?.adaNo || selectedParcelMeta?.parselNo
       );
@@ -339,7 +375,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
           ? `
             <div style="display:flex;flex-direction:column;align-items:center;">
               <div style="background:${caseVisual.bgColor};color:#ffffff;font-size:10px;font-weight:800;font-family:monospace;padding:2px 6px;border-radius:5px;border:1.5px solid #ffffff;box-shadow:0 3px 8px rgba(0,0,0,0.3);white-space:nowrap;margin-bottom:2px;">
-                ${caseVisual.icon} ${adaParselShort}
+                ${caseVisual.icon} ${escapeMapHtml(adaParselShort)}
               </div>
               <div style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:50%;background:${caseVisual.bgColor};color:#ffffff;border:2.5px solid #ffffff;box-shadow:0 6px 16px rgba(15,23,42,0.4);font-weight:700;font-size:15px;">
                 ${caseVisual.icon}
@@ -363,31 +399,31 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
 
       targetMarker.bindPopup(`
         <div style="min-width:205px;">
-          <div style="font-size:11px;font-weight:700;color:${caseVisual.bgColor};">${caseVisual.icon} ${caseVisual.caseType.toLocaleUpperCase("tr-TR")}</div>
-          <div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:2px;">${
+          <div style="font-size:11px;font-weight:700;color:${caseVisual.bgColor};">${caseVisual.icon} ${escapeMapHtml(caseVisual.caseType.toLocaleUpperCase("tr-TR"))}</div>
+          <div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:2px;">${escapeMapHtml(
             selectedLabel || "Seçilen Nokta"
-          }</div>
+          )}</div>
           ${
             hasAdaParsel
               ? `<div style="margin-top:4px;padding:4px 6px;background:#fef3c7;border:1px solid #fcd34d;border-radius:6px;font-size:11px;color:#92400e;">
-                  <strong>📐 ${selectedParcelMeta?.adaNo || "0"} Ada / ${
+                  <strong>📐 ${escapeMapHtml(selectedParcelMeta?.adaNo || "0")} Ada / ${escapeMapHtml(
                   selectedParcelMeta?.parselNo || "1"
-                } Parsel</strong>
+                )} Parsel</strong>
                   ${
                     selectedParcelMeta?.nitelik
-                      ? `<br/>Nitelik: ${selectedParcelMeta.nitelik}`
+                      ? `<br/>Nitelik: ${escapeMapHtml(selectedParcelMeta.nitelik)}`
                       : ""
                   }
                   ${
                     selectedParcelMeta?.yuzolcumuM2
-                      ? `<br/>Yüzölçümü: ${formatAreaM2(
-                          selectedParcelMeta.yuzolcumuM2
+                      ? `<br/>Yüzölçümü: ${escapeMapHtml(
+                          formatAreaM2(selectedParcelMeta.yuzolcumuM2)
                         )} m²`
                       : ""
                   }
                   ${
                     selectedParcelMeta?.paftaNo
-                      ? `<br/>Pafta: ${selectedParcelMeta.paftaNo}`
+                      ? `<br/>Pafta: ${escapeMapHtml(selectedParcelMeta.paftaNo)}`
                       : ""
                   }
                 </div>`
@@ -410,6 +446,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     const layerGroup = layerGroupRef.current;
     if (!map || !layerGroup) return;
 
+    const popupTimers: number[] = [];
     layerGroup.clearLayers();
 
     // 1. Always render Fatsa Adliyesi (Center Anchor Marker)
@@ -433,8 +470,8 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     courthouseMarker.bindPopup(`
       <div style="min-width:190px;">
         <div style="font-size:11px;font-weight:600;color:#10b981;margin-bottom:2px;">BAŞLANGIÇ / VARIŞ MERKEZ NOKTASI</div>
-        <div style="font-size:13px;font-weight:700;color:#0f172a;">🏛️ ${FATSA_COURTHOUSE.name}</div>
-        <div style="font-size:11px;color:#64748b;margin-top:2px;">${FATSA_COURTHOUSE.address}</div>
+        <div style="font-size:13px;font-weight:700;color:#0f172a;">🏛️ ${escapeMapHtml(FATSA_COURTHOUSE.name)}</div>
+        <div style="font-size:11px;color:#64748b;margin-top:2px;">${escapeMapHtml(FATSA_COURTHOUSE.address)}</div>
         <div style="font-size:11px;font-family:monospace;color:#475569;margin-top:4px;">${FATSA_COURTHOUSE.lat}, ${FATSA_COURTHOUSE.lng}</div>
       </div>
     `);
@@ -443,14 +480,18 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     if (mode === "picker") {
       // Also render existing inspections with their dynamic case-type icon & color so the user sees nearby planned locations on the map
       inspections.forEach((rec) => {
+        if (!isValidLatLng(rec.lat, rec.lng)) return;
         const adaParselText = formatAdaParselLabel(rec);
         const vehicleText = formatVehicleLabel(rec);
         const addressText = formatAddressLabel(rec);
         const cMeta = getCaseTypeVisualMeta(rec.caseType);
+        const titleAttr = escapeMapHtml(
+          `[${rec.district || "Fatsa"}] ${rec.neighborhood} - ${rec.caseType} (${formatDateTR(rec.date)})`
+        );
         const existingIcon = L.divIcon({
           className: "custom-div-icon",
           html: `
-            <div title="[${rec.district || "Fatsa"}] ${rec.neighborhood} - ${rec.caseType} (${formatDateTR(rec.date)})" style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:${cMeta.bgColor};color:#ffffff;border:2px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.3);font-size:13px;opacity:0.9;">
+            <div title="${titleAttr}" style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:${cMeta.bgColor};color:#ffffff;border:2px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.3);font-size:13px;opacity:0.9;">
               ${rec.subjectType === "arac" ? "🚗" : rec.subjectType === "adres" ? "🏠" : cMeta.icon}
             </div>
           `,
@@ -461,27 +502,27 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         const m = L.marker([rec.lat, rec.lng], { icon: existingIcon });
         m.bindPopup(`
           <div style="min-width:195px;">
-            <div style="font-size:10px;font-weight:700;color:${cMeta.bgColor};">${cMeta.icon} ${rec.caseType.toLocaleUpperCase("tr-TR")}</div>
-            <div style="font-size:11px;color:#64748b;margin-top:1px;">Planlı Keşif · ${formatDateTR(rec.date)} (${rec.time})</div>
-            <div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:2px;">[${rec.district || "Fatsa"}] ${rec.neighborhood}</div>
+            <div style="font-size:10px;font-weight:700;color:${cMeta.bgColor};">${cMeta.icon} ${escapeMapHtml((rec.caseType || "").toLocaleUpperCase("tr-TR"))}</div>
+            <div style="font-size:11px;color:#64748b;margin-top:1px;">Planlı Keşif · ${escapeMapHtml(formatDateTR(rec.date))} (${escapeMapHtml(rec.time)})</div>
+            <div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:2px;">[${escapeMapHtml(rec.district || "Fatsa")}] ${escapeMapHtml(rec.neighborhood)}</div>
             ${
               vehicleText
-                ? `<div style="font-size:11px;font-weight:700;color:#4338ca;margin-top:2px;">🚗 Plaka: ${vehicleText}</div>`
+                ? `<div style="font-size:11px;font-weight:700;color:#4338ca;margin-top:2px;">🚗 Plaka: ${escapeMapHtml(vehicleText)}</div>`
                 : ""
             }
             ${
               adaParselText
-                ? `<div style="font-size:11px;font-weight:700;color:#b45309;margin-top:2px;">📐 ${adaParselText}${rec.yuzolcumuM2 ? ` (${formatAreaM2(rec.yuzolcumuM2)} m²)` : ""}</div>`
+                ? `<div style="font-size:11px;font-weight:700;color:#b45309;margin-top:2px;">📐 ${escapeMapHtml(adaParselText)}${rec.yuzolcumuM2 ? ` (${escapeMapHtml(formatAreaM2(rec.yuzolcumuM2))} m²)` : ""}</div>`
                 : ""
             }
             ${
               addressText
-                ? `<div style="font-size:11px;font-weight:700;color:#0f766e;margin-top:2px;">🏠 ${addressText}</div>`
+                ? `<div style="font-size:11px;font-weight:700;color:#0f766e;margin-top:2px;">🏠 ${escapeMapHtml(addressText)}</div>`
                 : ""
             }
-            <div style="font-size:12px;color:#1e293b;margin-top:2px;">Dosya: <strong>${rec.esasNo}</strong></div>
-            ${rec.experts ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Bilirkişi: ${rec.experts}</div>` : ""}
-            ${rec.createdBy ? `<div style="font-size:10px;color:#64748b;margin-top:2px;">Ekleyen: <strong>${rec.createdBy}</strong></div>` : ""}
+            <div style="font-size:12px;color:#1e293b;margin-top:2px;">Dosya: <strong>${escapeMapHtml(rec.esasNo)}</strong></div>
+            ${rec.experts ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Bilirkişi: ${escapeMapHtml(rec.experts)}</div>` : ""}
+            ${rec.createdBy ? `<div style="font-size:10px;color:#64748b;margin-top:2px;">Ekleyen: <strong>${escapeMapHtml(rec.createdBy)}</strong></div>` : ""}
           </div>
         `);
         m.addTo(layerGroup);
@@ -489,8 +530,11 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         if (rec.subjectType !== "arac" && rec.subjectType !== "adres") {
           if (rec.parcels && rec.parcels.length > 0) {
             rec.parcels.forEach((p) => {
-              if (p.polygon && p.polygon.length >= 3) {
-                L.polygon(p.polygon, {
+              const safePoly = (p.polygon || []).filter(
+                (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+              );
+              if (safePoly.length >= 3) {
+                L.polygon(safePoly, {
                   color: cMeta.bgColor,
                   weight: 1.8,
                   fillColor: cMeta.bgColor,
@@ -500,13 +544,18 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
               }
             });
           } else if (rec.parcelPolygon && rec.parcelPolygon.length >= 3) {
-            L.polygon(rec.parcelPolygon, {
-              color: cMeta.bgColor,
-              weight: 1.8,
-              fillColor: cMeta.bgColor,
-              fillOpacity: 0.18,
-              dashArray: "3, 4",
-            }).addTo(layerGroup);
+            const safePoly = rec.parcelPolygon.filter(
+              (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+            );
+            if (safePoly.length >= 3) {
+              L.polygon(safePoly, {
+                color: cMeta.bgColor,
+                weight: 1.8,
+                fillColor: cMeta.bgColor,
+                fillOpacity: 0.18,
+                dashArray: "3, 4",
+              }).addTo(layerGroup);
+            }
           }
         }
       });
@@ -514,10 +563,13 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
       const { bounds: parcelBounds, marker: targetMarker } =
         renderSelectedParcelBoundary(layerGroup);
 
-      if (selectedLat && selectedLng) {
+      if (isValidLatLng(selectedLat, selectedLng)) {
+        const safeRoute = (pickerRouteGeometry || []).filter(
+          (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+        );
         const polyCoords: [number, number][] =
-          pickerRouteGeometry && pickerRouteGeometry.length > 1
-            ? pickerRouteGeometry
+          safeRoute.length > 1
+            ? safeRoute
             : [
                 [FATSA_COURTHOUSE.lat, FATSA_COURTHOUSE.lng],
                 [selectedLat, selectedLng],
@@ -527,16 +579,18 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
           color: "#10b981",
           weight: 4,
           opacity: 0.9,
-          dashArray:
-            pickerRouteGeometry && pickerRouteGeometry.length > 2
-              ? undefined
-              : "6, 8",
+          dashArray: safeRoute.length > 2 ? undefined : "6, 8",
         }).addTo(layerGroup);
 
         if (focusParcelZoomTrigger > 0 && parcelBounds) {
           map.fitBounds(parcelBounds.pad(0.65), { maxZoom: 18 });
           if (targetMarker) {
-            setTimeout(() => targetMarker.openPopup(), 200);
+            const t = window.setTimeout(() => {
+              if (mapInstanceRef.current === map && layerGroup.hasLayer(targetMarker)) {
+                targetMarker.openPopup();
+              }
+            }, 200);
+            popupTimers.push(t);
           }
         } else if (parcelBounds) {
           map.fitBounds(parcelBounds.pad(0.85), { maxZoom: 17 });
@@ -548,9 +602,9 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     } else {
       // OVERVIEW MODE: Render all or filtered inspections + their cadastral parcel polygons + dynamic case-type icons/colors
       const sorted = [...inspections].sort((a, b) => {
-        const dComp = a.date.localeCompare(b.date);
+        const dComp = (a.date || "").localeCompare(b.date || "");
         if (dComp !== 0) return dComp;
-        return a.time.localeCompare(b.time);
+        return (a.time || "").localeCompare(b.time || "");
       });
 
       const boundsPoints: [number, number][] = [
@@ -567,7 +621,9 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         const adaParselText = formatAdaParselLabel(rec);
         const vehicleText = formatVehicleLabel(rec);
         const addressText = formatAddressLabel(rec);
-        const recordStops = extractRecordLocationStops(rec);
+        const recordStops = extractRecordLocationStops(rec).filter((st) =>
+          isValidLatLng(st.lat, st.lng)
+        );
         const uniqueNeighs = getRecordUniqueNeighborhoods(rec);
 
         // Dosyadaki tüm mahalle ve parsel duraklarını harita sınırlarına (bounds) dahil et
@@ -589,8 +645,11 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         if (rec.subjectType !== "arac" && rec.subjectType !== "adres") {
           if (rec.parcels && rec.parcels.length > 0) {
             rec.parcels.forEach((p, pIdx) => {
-              if (p.polygon && p.polygon.length >= 3) {
-                const polyLayer = L.polygon(p.polygon, {
+              const safePoly = (p.polygon || []).filter(
+                (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+              );
+              if (safePoly.length >= 3) {
+                const polyLayer = L.polygon(safePoly, {
                   color: isFocused ? "#ea580c" : cMeta.bgColor,
                   weight: isFocused ? 3.5 : 2.5,
                   opacity: 0.95,
@@ -600,10 +659,10 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
 
                 polyLayer.bindPopup(`
                   <div style="min-width:210px;">
-                    <div style="font-size:10px;font-weight:700;color:${cMeta.bgColor};">${rec.esasNo} · ${pIdx + 1}. PARSEL</div>
-                    <div style="font-size:13px;font-weight:800;color:#0f172a;margin-top:2px;">📍 ${p.neighborhood || rec.neighborhood}</div>
-                    <div style="font-size:13px;font-weight:700;color:#b45309;margin-top:2px;">📐 ${p.adaNo} Ada / ${p.parselNo} Parsel</div>
-                    ${p.yuzolcumuM2 ? `<div style="font-size:11px;font-family:monospace;color:#059669;font-weight:700;margin-top:2px;">Yüzölçümü: ${formatAreaM2(p.yuzolcumuM2)} m²</div>` : ""}
+                    <div style="font-size:10px;font-weight:700;color:${cMeta.bgColor};">${escapeMapHtml(rec.esasNo)} · ${pIdx + 1}. PARSEL</div>
+                    <div style="font-size:13px;font-weight:800;color:#0f172a;margin-top:2px;">📍 ${escapeMapHtml(p.neighborhood || rec.neighborhood)}</div>
+                    <div style="font-size:13px;font-weight:700;color:#b45309;margin-top:2px;">📐 ${escapeMapHtml(p.adaNo)} Ada / ${escapeMapHtml(p.parselNo)} Parsel</div>
+                    ${p.yuzolcumuM2 ? `<div style="font-size:11px;font-family:monospace;color:#059669;font-weight:700;margin-top:2px;">Yüzölçümü: ${escapeMapHtml(formatAreaM2(p.yuzolcumuM2))} m²</div>` : ""}
                   </div>
                 `);
 
@@ -617,19 +676,24 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
               }
             });
           } else if (rec.parcelPolygon && rec.parcelPolygon.length >= 3) {
-            const polyLayer = L.polygon(rec.parcelPolygon, {
-              color: isFocused ? "#ea580c" : cMeta.bgColor,
-              weight: isFocused ? 3.5 : 2.5,
-              opacity: 0.95,
-              fillColor: isFocused ? "#f59e0b" : cMeta.bgColor,
-              fillOpacity: isFocused ? 0.42 : 0.25,
-            }).addTo(layerGroup);
+            const safePoly = rec.parcelPolygon.filter(
+              (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+            );
+            if (safePoly.length >= 3) {
+              const polyLayer = L.polygon(safePoly, {
+                color: isFocused ? "#ea580c" : cMeta.bgColor,
+                weight: isFocused ? 3.5 : 2.5,
+                opacity: 0.95,
+                fillColor: isFocused ? "#f59e0b" : cMeta.bgColor,
+                fillOpacity: isFocused ? 0.42 : 0.25,
+              }).addTo(layerGroup);
 
-            if (isFocused) {
-              if (!focusedParcelBounds) {
-                focusedParcelBounds = polyLayer.getBounds();
-              } else {
-                focusedParcelBounds.extend(polyLayer.getBounds());
+              if (isFocused) {
+                if (!focusedParcelBounds) {
+                  focusedParcelBounds = polyLayer.getBounds();
+                } else {
+                  focusedParcelBounds.extend(polyLayer.getBounds());
+                }
               }
             }
           }
@@ -638,9 +702,12 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         // Eğer tek bir dosyada birden fazla mahalle/durak varsa ve gün filtresi kapalıysa (veya bu dosya seçiliyse),
         // aynı dosyanın mahallelerini birbirine bağlayan yardımcı kesikli rota çizgisi çiz
         if (recordStops.length > 1 && (!filterDate || isFocused)) {
+          const safeRecRoute = (rec.routeGeometry || []).filter(
+            (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+          );
           const multiStopCoords: [number, number][] =
-            isFocused && rec.routeGeometry && rec.routeGeometry.length > 1
-              ? rec.routeGeometry
+            isFocused && safeRecRoute.length > 1
+              ? safeRecRoute
               : [
                   [FATSA_COURTHOUSE.lat, FATSA_COURTHOUSE.lng],
                   ...recordStops.map((s) => [s.lat, s.lng] as [number, number]),
@@ -697,7 +764,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
                     ? `<div style="background:${
                         isFocused ? "#0f172a" : cMeta.bgColor
                       };color:#ffffff;font-size:9px;font-weight:700;font-family:monospace;padding:1px 5px;border-radius:4px;border:1px solid #ffffff;white-space:nowrap;margin-bottom:2px;box-shadow:0 2px 4px rgba(0,0,0,0.25);">
-                        ${topBadgeText}
+                        ${escapeMapHtml(topBadgeText)}
                       </div>`
                     : ""
                 }
@@ -712,7 +779,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
                   ${
                     stopNumberBadge
                       ? `<span style="position:absolute;top:-5px;right:-6px;display:flex;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 3px;border-radius:999px;background:#0f172a;color:#ffffff;border:1.5px solid #ffffff;font-size:9px;font-weight:800;font-family:monospace;">
-                          ${stopNumberBadge}
+                          ${escapeMapHtml(stopNumberBadge)}
                         </span>`
                       : ""
                   }
@@ -738,57 +805,57 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
             <div style="min-width:240px;">
               <div style="display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:5px;background:${cMeta.badgeBg};color:${cMeta.badgeText};font-size:10px;font-weight:800;margin-bottom:4px;">
                 <span>${cMeta.icon}</span>
-                <span>${rec.caseType}</span>
+                <span>${escapeMapHtml(rec.caseType)}</span>
               </div>
               <div style="font-size:11px;font-weight:600;color:#059669;">
-                ${isFilteredDay ? `${index + 1}. DOSYA${isMultiStopFile ? ` (${stopIdx + 1}. Mahalle Durağı)` : ""} · ` : ""}${formatDateTR(rec.date)} · Saat ${rec.time}
+                ${isFilteredDay ? `${index + 1}. DOSYA${isMultiStopFile ? ` (${stopIdx + 1}. Mahalle Durağı)` : ""} · ` : ""}${escapeMapHtml(formatDateTR(rec.date))} · Saat ${escapeMapHtml(rec.time)}
               </div>
               <div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">
-                📍 [${rec.district || "Fatsa"}] ${stop.neighborhood}
+                📍 [${escapeMapHtml(rec.district || "Fatsa")}] ${escapeMapHtml(stop.neighborhood)}
               </div>
               ${
                 uniqueNeighs.length > 1
-                  ? `<div style="font-size:11px;font-weight:700;color:#0284c7;margin-top:2px;">🗺️ Dosyadaki Tüm Mahalleler (${uniqueNeighs.length}): ${allNeighsText}</div>`
+                  ? `<div style="font-size:11px;font-weight:700;color:#0284c7;margin-top:2px;">🗺️ Dosyadaki Tüm Mahalleler (${uniqueNeighs.length}): ${escapeMapHtml(allNeighsText)}</div>`
                   : ""
               }
               <div style="font-size:12px;color:#334155;margin-top:2px;">
-                Dosya No: <strong>${rec.esasNo}</strong>
+                Dosya No: <strong>${escapeMapHtml(rec.esasNo)}</strong>
               </div>
               ${
                 rec.experts
-                  ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Bilirkişi: <strong>${rec.experts}</strong></div>`
+                  ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Bilirkişi: <strong>${escapeMapHtml(rec.experts)}</strong></div>`
                   : ""
               }
               ${
                 rec.createdBy
-                  ? `<div style="font-size:11px;color:#334155;margin-top:2px;">Ekleyen: <strong>${rec.createdBy}</strong></div>`
+                  ? `<div style="font-size:11px;color:#334155;margin-top:2px;">Ekleyen: <strong>${escapeMapHtml(rec.createdBy)}</strong></div>`
                   : ""
               }
               ${
                 vehicleText
                   ? `<div style="margin-top:5px;padding:5px 7px;background:#eef2ff;border:1px solid #c7d2fe;border-radius:6px;font-size:11px;color:#312e81;">
-                      <div style="font-weight:800;">🚗 Araç Plaka: ${vehicleText}</div>
-                      ${rec.vehicleInfo?.damageSummary ? `<div style="margin-top:1px;">Hasar/Tespit: <strong>${rec.vehicleInfo.damageSummary}</strong></div>` : ""}
-                      ${rec.vehicleInfo?.inspectionPlace ? `<div style="margin-top:1px;">İnceleme Yeri: ${rec.vehicleInfo.inspectionPlace}</div>` : ""}
+                      <div style="font-weight:800;">🚗 Araç Plaka: ${escapeMapHtml(vehicleText)}</div>
+                      ${rec.vehicleInfo?.damageSummary ? `<div style="margin-top:1px;">Hasar/Tespit: <strong>${escapeMapHtml(rec.vehicleInfo.damageSummary)}</strong></div>` : ""}
+                      ${rec.vehicleInfo?.inspectionPlace ? `<div style="margin-top:1px;">İnceleme Yeri: ${escapeMapHtml(rec.vehicleInfo.inspectionPlace)}</div>` : ""}
                     </div>`
                   : ""
               }
               ${
                 adaParselText
                   ? `<div style="margin-top:5px;padding:5px 7px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;font-size:11px;color:#92400e;">
-                      <div style="font-weight:800;">📐 ${adaParselText}</div>
+                      <div style="font-weight:800;">📐 ${escapeMapHtml(adaParselText)}</div>
                       ${
                         rec.parcels && rec.parcels.length > 1
                           ? `<div style="margin-top:2px;font-family:monospace;font-size:10px;">${rec.parcels
                               .map(
                                 (p, pIdx) =>
-                                  `${pIdx + 1}) ${p.neighborhood ? `[${p.neighborhood.replace(" Mahallesi", "")}] ` : ""}${p.adaNo}/${p.parselNo}`
+                                  `${pIdx + 1}) ${p.neighborhood ? `[${escapeMapHtml(p.neighborhood.replace(" Mahallesi", ""))}] ` : ""}${escapeMapHtml(p.adaNo)}/${escapeMapHtml(p.parselNo)}`
                               )
                               .join(" · ")}</div>`
                           : ""
                       }
-                      ${rec.nitelik ? `<div style="margin-top:1px;">Nitelik: <strong>${rec.nitelik}</strong></div>` : ""}
-                      ${rec.yuzolcumuM2 ? `<div style="font-family:monospace;margin-top:1px;">Yüzölçümü: <strong>${formatAreaM2(rec.yuzolcumuM2)} m²</strong>${rec.paftaNo ? ` · Pafta: ${rec.paftaNo}` : ""}</div>` : ""}
+                      ${rec.nitelik ? `<div style="margin-top:1px;">Nitelik: <strong>${escapeMapHtml(rec.nitelik)}</strong></div>` : ""}
+                      ${rec.yuzolcumuM2 ? `<div style="font-family:monospace;margin-top:1px;">Yüzölçümü: <strong>${escapeMapHtml(formatAreaM2(rec.yuzolcumuM2))} m²</strong>${rec.paftaNo ? ` · Pafta: ${escapeMapHtml(rec.paftaNo)}` : ""}</div>` : ""}
                     </div>`
                   : ""
               }
@@ -796,23 +863,21 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
                 addressText
                   ? `<div style="margin-top:5px;padding:5px 7px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:6px;font-size:11px;color:#115e59;">
                       <div style="font-weight:800;">🏠 Adres Bazlı Keşif</div>
-                      <div style="margin-top:1px;"><strong>${rec.addressDetail || stop.neighborhood}</strong></div>
-                      ${rec.bagimsizBolumNo ? `<div style="margin-top:1px;">Daire / Bağımsız Bölüm No: <strong>${rec.bagimsizBolumNo}</strong></div>` : ""}
-                      ${rec.nitelik ? `<div style="margin-top:1px;">Nitelik: <strong>${rec.nitelik}</strong></div>` : ""}
+                      <div style="margin-top:1px;"><strong>${escapeMapHtml(rec.addressDetail || stop.neighborhood)}</strong></div>
+                      ${rec.bagimsizBolumNo ? `<div style="margin-top:1px;">Daire / Bağımsız Bölüm No: <strong>${escapeMapHtml(rec.bagimsizBolumNo)}</strong></div>` : ""}
+                      ${rec.nitelik ? `<div style="margin-top:1px;">Nitelik: <strong>${escapeMapHtml(rec.nitelik)}</strong></div>` : ""}
                     </div>`
                   : rec.addressDetail
-                  ? `<div style="font-size:11px;color:#64748b;margin-top:3px;">${rec.addressDetail}</div>`
+                  ? `<div style="font-size:11px;color:#64748b;margin-top:3px;">${escapeMapHtml(rec.addressDetail)}</div>`
                   : ""
               }
               <div style="font-size:11px;color:#0f172a;margin-top:6px;padding-top:5px;border-top:1px solid #e2e8f0;font-family:monospace;">
-                Adliye Toplam Güzergah: <strong>${rec.distanceKm} km</strong> (~${rec.durationMin} dk)
+                Adliye Toplam Güzergah: <strong>${escapeMapHtml(rec.distanceKm)} km</strong> (~${escapeMapHtml(rec.durationMin)} dk)
               </div>
             </div>
           `);
 
-          if (onSelectInspection) {
-            marker.on("click", () => onSelectInspection(rec));
-          }
+          marker.on("click", () => onSelectInspectionRef.current?.(rec));
 
           if (isFocused && stopIdx === 0) {
             focusedMarker = marker;
@@ -837,17 +902,24 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
 
       // If filterDate is active (or dailyRouteGeometry provided), draw polyline connecting Courthouse -> all neighborhoods & stops in order
       if (filterDate && sorted.length > 0) {
-        const fallbackWaypoints = buildDailyRoutePoints(sorted);
+        const fallbackWaypoints = buildDailyRoutePoints(sorted).filter((w) =>
+          isValidLatLng(w.lat, w.lng)
+        );
+        const safeDailyGeom = (dailyRouteGeometry || []).filter(
+          (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+        );
         const routeCoords: [number, number][] =
-          dailyRouteGeometry && dailyRouteGeometry.length > 1
-            ? dailyRouteGeometry
+          safeDailyGeom.length > 1
+            ? safeDailyGeom
             : fallbackWaypoints.map((w) => [w.lat, w.lng] as [number, number]);
 
-        L.polyline(routeCoords, {
-          color: "#10b981",
-          weight: 4.5,
-          opacity: 0.92,
-        }).addTo(layerGroup);
+        if (routeCoords.length > 1) {
+          L.polyline(routeCoords, {
+            color: "#10b981",
+            weight: 4.5,
+            opacity: 0.92,
+          }).addTo(layerGroup);
+        }
       }
 
       if (focusedParcelBounds) {
@@ -855,26 +927,38 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
           maxZoom: 18,
         });
         if (focusedMarker) {
-          setTimeout(() => {
-            focusedMarker?.openPopup();
+          const mToOpen = focusedMarker;
+          const t = window.setTimeout(() => {
+            if (mapInstanceRef.current === map && layerGroup.hasLayer(mToOpen)) {
+              mToOpen.openPopup();
+            }
           }, 250);
+          popupTimers.push(t);
         }
       } else if (focusedInspectionId) {
         const targetRec = sorted.find((r) => r.id === focusedInspectionId);
-        if (targetRec) {
+        if (targetRec && isValidLatLng(targetRec.lat, targetRec.lng)) {
           map.setView([targetRec.lat, targetRec.lng], 17);
           if (focusedMarker) {
-            setTimeout(() => {
-              focusedMarker?.openPopup();
+            const mToOpen = focusedMarker;
+            const t = window.setTimeout(() => {
+              if (mapInstanceRef.current === map && layerGroup.hasLayer(mToOpen)) {
+                mToOpen.openPopup();
+              }
             }, 250);
+            popupTimers.push(t);
           }
         }
       } else if (focusParcelZoomTrigger > 0 && queriedParcelBounds) {
         map.fitBounds(queriedParcelBounds.pad(0.65), { maxZoom: 18 });
         if (queriedMarker) {
-          setTimeout(() => {
-            queriedMarker?.openPopup();
+          const mToOpen = queriedMarker;
+          const t = window.setTimeout(() => {
+            if (mapInstanceRef.current === map && layerGroup.hasLayer(mToOpen)) {
+              mToOpen.openPopup();
+            }
           }, 250);
+          popupTimers.push(t);
         }
       } else if (boundsPoints.length > 1) {
         const bounds = L.latLngBounds(boundsPoints).pad(0.2);
@@ -883,6 +967,10 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         map.setView([FATSA_COURTHOUSE.lat, FATSA_COURTHOUSE.lng], 12);
       }
     }
+
+    return () => {
+      popupTimers.forEach((t) => window.clearTimeout(t));
+    };
   }, [
     mode,
     selectedLat,
@@ -890,7 +978,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     selectedLabel,
     selectedCaseType,
     selectedParcelPolygon,
-    selectedParcelMeta,
+    selectedParcelMetaKey,
     selectedParcels,
     focusParcelZoomTrigger,
     pickerRouteGeometry,
@@ -898,16 +986,44 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     filterDate,
     focusedInspectionId,
     dailyRouteGeometry,
-    onSelectInspection,
   ]);
+
+  const hasZoomableSelectedParcel = (() => {
+    if (mode === "overview" && Boolean(focusedInspectionId)) return false;
+    if (selectedParcels && selectedParcels.length > 0) {
+      return selectedParcels.some(
+        (p) => Array.isArray(p.polygon) && p.polygon.length >= 3
+      );
+    }
+    return Boolean(selectedParcelPolygon && selectedParcelPolygon.length >= 3);
+  })();
 
   const handleZoomToSelectedParcel = () => {
     const map = mapInstanceRef.current;
     if (!map) return;
-    if (selectedParcelPolygon && selectedParcelPolygon.length >= 3) {
-      const b = L.latLngBounds(selectedParcelPolygon).pad(0.55);
-      map.fitBounds(b, { maxZoom: 18 });
-    } else if (selectedLat && selectedLng) {
+    let combinedBounds: L.LatLngBounds | null = null;
+    if (selectedParcels && selectedParcels.length > 0) {
+      selectedParcels.forEach((p) => {
+        const safePoly = (p.polygon || []).filter(
+          (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+        );
+        if (safePoly.length >= 3) {
+          const b = L.latLngBounds(safePoly);
+          combinedBounds = combinedBounds ? combinedBounds.extend(b) : b;
+        }
+      });
+    }
+    if (!combinedBounds && selectedParcelPolygon && selectedParcelPolygon.length >= 3) {
+      const safePoly = selectedParcelPolygon.filter(
+        (pt) => Array.isArray(pt) && isValidLatLng(pt[0], pt[1])
+      );
+      if (safePoly.length >= 3) {
+        combinedBounds = L.latLngBounds(safePoly);
+      }
+    }
+    if (combinedBounds) {
+      map.fitBounds((combinedBounds as L.LatLngBounds).pad(0.55), { maxZoom: 18 });
+    } else if (isValidLatLng(selectedLat, selectedLng)) {
       map.setView([selectedLat, selectedLng], 17);
     }
   };
@@ -920,7 +1036,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
 
       {/* Top-Right Layer Switcher & Parcel Focus Button (100% Free, No API Key Required) */}
       <div className="absolute right-3 top-3 z-[400] flex flex-wrap items-center gap-1 rounded-lg border border-slate-200/90 bg-white/95 p-1 shadow-sm backdrop-blur-sm">
-        {selectedParcelPolygon && selectedParcelPolygon.length >= 3 && (
+        {hasZoomableSelectedParcel && (
           <button
             type="button"
             onClick={handleZoomToSelectedParcel}

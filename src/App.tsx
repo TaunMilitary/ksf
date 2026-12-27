@@ -61,10 +61,10 @@ import {
 import {
   ActiveTab,
   AppPreferences,
+  CloudSyncBundle,
   CloudSyncConfig,
   CourtDistrict,
   CourtUserTitle,
-  FontScalePreference,
   InspectionAuditEntry,
   InspectionRecord,
   InspectionStatus,
@@ -74,6 +74,7 @@ import {
   PdfExportPeriod,
   RegisteredExpert,
   SmartSuggestion,
+  SyncTombstoneMap,
   ThemePreference,
   UserProfileConfig,
   WeatherForecast,
@@ -117,7 +118,9 @@ import {
   formatUserProfileCreator,
   formatVehicleLabel,
   geocodeStreetAddressInDistrict,
+  getLocalTodayIso,
   getRecordUniqueNeighborhoods,
+  isStaticOnlyHost,
   NominatimSearchResult,
   parsePastedParcelText,
   parseTkgmGeoJson,
@@ -150,7 +153,28 @@ import { StatisticsDashboardView } from "./components/StatisticsDashboardView";
 import { ControlCenterHomeView } from "./components/ControlCenterHomeView";
 import { FieldMediaNotesModal } from "./components/FieldMediaNotesModal";
 import { AiAssistantModal } from "./components/AiAssistantModal";
+import { LoginScreen } from "./components/LoginScreen";
+import { GitHubPublishModal } from "./components/GitHubPublishModal";
+import { SettingsView } from "./components/SettingsView";
+import {
+  CompletionStaffModal,
+  ExcelExportModal,
+  PdfExportModal,
+  ShareRouteModal,
+} from "./components/ExportAndCompletionModals";
 import { DEFAULT_REGISTERED_EXPERTS } from "./services/wordMinutesService";
+import { verifyAppPassword } from "./services/authService";
+import {
+  enrichLegacyRecord,
+  isSampleInspectionRecord,
+  mergeSyncState,
+  pruneTombstones,
+  SyncMergeStats,
+} from "./services/syncMergeService";
+import {
+  deleteMediaForRecord,
+  offloadRecordsMediaToIndexedDB,
+} from "./services/mediaStorageService";
 import {
   GitHubPublishResult,
   publishProjectToGitHubPagesKsf,
@@ -159,6 +183,8 @@ import {
 const STORAGE_KEY_RECORDS = "fatsa_adliyesi_kesif_kayitlari_v5";
 const STORAGE_KEY_REGISTERED_EXPERTS =
   "fatsa_adliyesi_bilirkisi_listesi_v1";
+const STORAGE_KEY_DELETED_IDS = "fatsa_adliyesi_deleted_ids_v1";
+const STORAGE_KEY_STAFF_SICILS = "fatsa_adliyesi_staff_sicils_v1";
 const LEGACY_RECORD_KEYS = [
   "fatsa_adliyesi_kesif_kayitlari_v4",
   "fatsa_adliyesi_kesif_kayitlari_v3",
@@ -172,68 +198,33 @@ const STORAGE_KEY_AUTH_REMEMBER = "fatsa_adliyesi_auth_remember_v1";
 const STORAGE_KEY_PUBLISHED_KSF = "fatsa_adliyesi_published_ksf_v1";
 const STORAGE_KEY_APP_PREFS = "fatsa_adliyesi_app_prefs_v1";
 const STORAGE_KEY_READ_NOTIFS = "fatsa_adliyesi_read_notifs_v1";
-const REQUIRED_APP_PASSWORD = "Fatsa2.SHM52";
-
-/**
- * Varsayılan örnek veri kayıtlarını tespit eder (kullanıcının kendi girdiği keşifleri korur, örnek verileri ayıklar)
- */
-function isSampleInspectionRecord(item: any): boolean {
-  if (!item || typeof item !== "object") return true;
-  const idStr = String(item.id || "");
-  return idStr.startsWith("fatsa-kesif-") || idStr.startsWith("sample-");
-}
-
-/**
- * Kayıtlarda ada/parsel metin içinde yazılmışsa ayrıştırır (sahte poligon üretmez)
- */
-function enrichLegacyRecord(item: any): InspectionRecord {
-  const district: CourtDistrict = item.district || "Fatsa";
-  let adaNo: string | undefined = item.adaNo;
-  let parselNo: string | undefined = item.parselNo;
-
-  if ((!adaNo || !parselNo) && typeof item.addressDetail === "string") {
-    const m = item.addressDetail.match(/(\d+)\s*Ada\s*(\d+)\s*Parsel/i);
-    if (m) {
-      adaNo = adaNo || m[1];
-      parselNo = parselNo || m[2];
-    }
-  }
-
-  return {
-    ...item,
-    district,
-    adaNo,
-    parselNo,
-  };
-}
 
 export default function App() {
   // 1. State: Inspection Records (Kullanıcının girdiği gerçek verileri korur, örnek veri içermez)
   const [inspections, setInspections] = useState<InspectionRecord[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_RECORDS);
-      if (saved) {
+      if (saved !== null) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          const userRecords = parsed
+          return parsed
             .filter((item) => !isSampleInspectionRecord(item))
             .map(enrichLegacyRecord);
-          if (userRecords.length > 0) {
-            return userRecords;
-          }
         }
       }
-      // Fallback: eski anahtarlarda kullanıcı verisi varsa kurtar
-      for (const oldKey of LEGACY_RECORD_KEYS) {
-        const oldSaved = localStorage.getItem(oldKey);
-        if (oldSaved) {
-          const parsedOld = JSON.parse(oldSaved);
-          if (Array.isArray(parsedOld)) {
-            const recovered = parsedOld
-              .filter((item) => !isSampleInspectionRecord(item))
-              .map(enrichLegacyRecord);
-            if (recovered.length > 0) {
-              return recovered;
+      // Fallback: yalnızca v5 anahtarı henüz hiç oluşturulmamışsa eski anahtarlardan kurtar
+      if (saved === null) {
+        for (const oldKey of LEGACY_RECORD_KEYS) {
+          const oldSaved = localStorage.getItem(oldKey);
+          if (oldSaved) {
+            const parsedOld = JSON.parse(oldSaved);
+            if (Array.isArray(parsedOld)) {
+              const recovered = parsedOld
+                .filter((item) => !isSampleInspectionRecord(item))
+                .map(enrichLegacyRecord);
+              if (recovered.length > 0) {
+                return recovered;
+              }
             }
           }
         }
@@ -370,7 +361,7 @@ export default function App() {
   const [agendaDateTo, setAgendaDateTo] = useState("");
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Açılış Şifre Koruması ("Fatsa2.SHM52") State
+  // Açılış Şifre Koruması (tuzlanmış SHA-256 doğrulamalı) State
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     try {
       return (
@@ -425,7 +416,7 @@ export default function App() {
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
   const [pdfPeriod, setPdfPeriod] = useState<PdfExportPeriod>("weekly");
   const [pdfReferenceDate, setPdfReferenceDate] = useState<string>(
-    () => inspections[0]?.date || new Date().toISOString().split("T")[0]
+    () => inspections[0]?.date || getLocalTodayIso()
   );
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
@@ -444,9 +435,7 @@ export default function App() {
   const [excelYearMonth, setExcelYearMonth] = useState<string>(() => {
     const firstCompleted = inspections.find((r) => r.status === "yapildi");
     const refDate =
-      firstCompleted?.date ||
-      inspections[0]?.date ||
-      new Date().toISOString().split("T")[0];
+      firstCompleted?.date || inspections[0]?.date || getLocalTodayIso();
     return refDate.slice(0, 7);
   });
   const [excelOnlyCompleted, setExcelOnlyCompleted] = useState<boolean>(true);
@@ -470,24 +459,132 @@ export default function App() {
     string | null
   >(null);
 
-  const handleSaveRegisteredExperts = (nextExperts: RegisteredExpert[]) => {
-    setRegisteredExperts(nextExperts);
+  // Silinen kayıt / bilirkişi tombstoneları (iki cihaz arası silme eşitlemesi için)
+  const [deletedRecordIds, setDeletedRecordIds] = useState<SyncTombstoneMap>(
+    () => {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY_DELETED_IDS);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.records) return pruneTombstones(parsed.records);
+          if (parsed && typeof parsed === "object") return pruneTombstones(parsed);
+        }
+      } catch {
+        // ignore
+      }
+      return {};
+    }
+  );
+  const [deletedExpertIds, setDeletedExpertIds] = useState<SyncTombstoneMap>(
+    () => {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY_DELETED_IDS);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.experts) return pruneTombstones(parsed.experts);
+        }
+      } catch {
+        // ignore
+      }
+      return {};
+    }
+  );
+
+  // Mahkeme personeli ad->sicil eşleşmeleri (yerel ve özel bulutta saklanır; açık koda yazılmaz)
+  const [staffSicils, setStaffSicils] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_STAFF_SICILS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (k.trim() && typeof v === "string" && v.trim()) {
+              map[k.trim()] = v.trim();
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    // Mevcut keşif kayıtlarındaki dolu sicil bilgilerini otomatik devral
+    for (const rec of inspections) {
+      if (rec.judgeName?.trim() && rec.judgeSicilNo?.trim() && !map[rec.judgeName.trim()]) {
+        map[rec.judgeName.trim()] = rec.judgeSicilNo.trim();
+      }
+      if (rec.clerkName?.trim() && rec.clerkSicilNo?.trim() && !map[rec.clerkName.trim()]) {
+        map[rec.clerkName.trim()] = rec.clerkSicilNo.trim();
+      }
+      if (rec.bailiffName?.trim() && rec.bailiffSicilNo?.trim() && !map[rec.bailiffName.trim()]) {
+        map[rec.bailiffName.trim()] = rec.bailiffSicilNo.trim();
+      }
+    }
+    return map;
+  });
+
+  useEffect(() => {
     try {
       localStorage.setItem(
-        STORAGE_KEY_REGISTERED_EXPERTS,
-        JSON.stringify(nextExperts)
+        STORAGE_KEY_DELETED_IDS,
+        JSON.stringify({
+          records: deletedRecordIds,
+          experts: deletedExpertIds,
+        })
       );
     } catch {
       // ignore
     }
-  };
+  }, [deletedRecordIds, deletedExpertIds]);
 
-  // Save records to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY_STAFF_SICILS,
+        JSON.stringify(staffSicils)
+      );
+    } catch {
+      // ignore
+    }
+  }, [staffSicils]);
+
+  // localStorage içinde inline Base64 kalmış eski medya verilerini arka planda IndexedDB'ye taşı
+  const hasOffloadedMediaRef = useRef(false);
+  useEffect(() => {
+    if (hasOffloadedMediaRef.current) return;
+    const hasInline = inspections.some(
+      (r) =>
+        r.photos?.some((p) => Boolean(p.dataUrl)) ||
+        r.voiceNotes?.some((v) => Boolean(v.audioDataUrl))
+    );
+    if (!hasInline) {
+      hasOffloadedMediaRef.current = true;
+      return;
+    }
+    hasOffloadedMediaRef.current = true;
+    let cancelled = false;
+    offloadRecordsMediaToIndexedDB(inspections).then((res) => {
+      if (!cancelled && res.migratedCount > 0) {
+        setInspections(res.records);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspections]);
+
+  // Save records to localStorage (warn user on quota overflow instead of silent data loss)
+  const [storageWarningBanner, setStorageWarningBanner] = useState<
+    string | null
+  >(null);
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(inspections));
+      setStorageWarningBanner(null);
     } catch {
-      // ignore
+      setStorageWarningBanner(
+        "⚠️ Uyarı: Tarayıcı depolama alanı (localStorage ~5 MB) dolduğu için son değişiklik kaydedilemedi! Lütfen büyük fotoğraf veya ses kayıtlarını silin ve JSON yedeği alın."
+      );
     }
   }, [inspections]);
 
@@ -513,6 +610,7 @@ export default function App() {
   }, [inspections]);
 
   const handleSaveCloudConfig = (newCfg: CloudSyncConfig) => {
+    cloudConfigRef.current = newCfg;
     setCloudConfig(newCfg);
     try {
       localStorage.setItem(STORAGE_KEY_CLOUD, JSON.stringify(newCfg));
@@ -521,27 +619,203 @@ export default function App() {
     }
   };
 
-  // Background cloud push if enabled (supports both GitHub and Google Apps Script)
-  const pushRecordsToCloudIfEnabled = useCallback(
-    async (updatedRecords: InspectionRecord[]) => {
-      if (cloudConfig.autoSync) {
-        try {
-          await syncPushToActiveCloud(cloudConfig, updatedRecords);
-        } catch {
-          // silent background sync
-        }
+  // Serialized background cloud push queue (prevents overlapping GitHub PUT SHA conflicts)
+  const cloudSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const cloudConfigRef = useRef<CloudSyncConfig>(cloudConfig);
+  cloudConfigRef.current = cloudConfig;
+
+  const syncSnapshotRef = useRef({
+    records: inspections,
+    deletedIds: deletedRecordIds,
+    registeredExperts,
+    deletedExpertIds,
+    staffSicils,
+  });
+  syncSnapshotRef.current = {
+    records: inspections,
+    deletedIds: deletedRecordIds,
+    registeredExperts,
+    deletedExpertIds,
+    staffSicils,
+  };
+
+  const applyMergedSyncBundle = useCallback(
+    (
+      remoteBundle: Partial<CloudSyncBundle>,
+      mode: "merge" | "replace" = "merge"
+    ): { bundle: CloudSyncBundle; stats: SyncMergeStats } => {
+      const current = syncSnapshotRef.current;
+      const merged =
+        mode === "replace"
+          ? {
+              records: (remoteBundle.records || [])
+                .filter((r) => !isSampleInspectionRecord(r))
+                .map(enrichLegacyRecord),
+              deletedIds: pruneTombstones(remoteBundle.deletedIds),
+              registeredExperts: Array.isArray(remoteBundle.registeredExperts)
+                ? remoteBundle.registeredExperts
+                : current.registeredExperts,
+              deletedExpertIds: pruneTombstones(remoteBundle.deletedExpertIds),
+              staffSicils: remoteBundle.staffSicils || current.staffSicils,
+              stats: {
+                added: remoteBundle.records?.length || 0,
+                updated: 0,
+                deleted: 0,
+                expertsMerged: remoteBundle.registeredExperts?.length || 0,
+              },
+            }
+          : mergeSyncState(current, remoteBundle);
+
+      syncSnapshotRef.current = {
+        records: merged.records,
+        deletedIds: merged.deletedIds,
+        registeredExperts: merged.registeredExperts,
+        deletedExpertIds: merged.deletedExpertIds,
+        staffSicils: merged.staffSicils,
+      };
+      setInspections(merged.records);
+      setDeletedRecordIds(merged.deletedIds);
+      setRegisteredExperts(merged.registeredExperts);
+      setDeletedExpertIds(merged.deletedExpertIds);
+      setStaffSicils(merged.staffSicils);
+      try {
+        localStorage.setItem(
+          STORAGE_KEY_REGISTERED_EXPERTS,
+          JSON.stringify(merged.registeredExperts)
+        );
+      } catch {
+        // ignore
       }
+
+      const bundle: CloudSyncBundle = {
+        court:
+          "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
+        schemaVersion: 2,
+        updatedAt: new Date().toISOString(),
+        count: merged.records.length,
+        records: merged.records,
+        deletedIds: merged.deletedIds,
+        registeredExperts: merged.registeredExperts,
+        deletedExpertIds: merged.deletedExpertIds,
+        staffSicils: merged.staffSicils,
+      };
+      return { bundle, stats: merged.stats };
     },
-    [cloudConfig]
+    []
   );
+
+  const pushRecordsToCloudIfEnabled = useCallback(
+    async (
+      updatedRecords: InspectionRecord[],
+      overrides?: Partial<{
+        deletedIds: SyncTombstoneMap;
+        registeredExperts: RegisteredExpert[];
+        deletedExpertIds: SyncTombstoneMap;
+        staffSicils: Record<string, string>;
+      }>
+    ) => {
+      if (!cloudConfigRef.current.autoSync) return;
+      const snap = syncSnapshotRef.current;
+      const bundleToPush: CloudSyncBundle = {
+        court:
+          "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
+        schemaVersion: 2,
+        updatedAt: new Date().toISOString(),
+        count: updatedRecords.length,
+        records: updatedRecords,
+        deletedIds: overrides?.deletedIds ?? snap.deletedIds,
+        registeredExperts:
+          overrides?.registeredExperts ?? snap.registeredExperts,
+        deletedExpertIds:
+          overrides?.deletedExpertIds ?? snap.deletedExpertIds,
+        staffSicils: overrides?.staffSicils ?? snap.staffSicils,
+      };
+
+      cloudSyncQueueRef.current = cloudSyncQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          const currentCfg = cloudConfigRef.current;
+          if (!currentCfg.autoSync) return;
+          try {
+            const res = await syncPushToActiveCloud(currentCfg, bundleToPush);
+            if (res?.mergedBundle) {
+              applyMergedSyncBundle(res.mergedBundle, "merge");
+            }
+            if (res?.synced) {
+              const nextCfg: CloudSyncConfig = {
+                ...currentCfg,
+                githubGistId: res.gistId || currentCfg.githubGistId,
+                lastSyncAt: new Date().toLocaleString("tr-TR"),
+              };
+              cloudConfigRef.current = nextCfg;
+              setCloudConfig(nextCfg);
+              try {
+                localStorage.setItem(STORAGE_KEY_CLOUD, JSON.stringify(nextCfg));
+              } catch {
+                // ignore
+              }
+            }
+          } catch (err: any) {
+            setFormBannerMessage(
+              `⚠️ Otomatik bulut senkronizasyonu başarısız oldu: ${
+                err?.message || "Ağ / GitHub hatası"
+              }`
+            );
+          }
+        });
+      return cloudSyncQueueRef.current;
+    },
+    [applyMergedSyncBundle]
+  );
+
+  const handleSaveRegisteredExperts = (nextExperts: RegisteredExpert[]) => {
+    const nowIso = new Date().toISOString();
+    const nextIds = new Set(nextExperts.map((e) => e.id));
+    const nextDeletedExperts: SyncTombstoneMap = { ...deletedExpertIds };
+    for (const prevExp of registeredExperts) {
+      if (prevExp.id && !nextIds.has(prevExp.id)) {
+        nextDeletedExperts[prevExp.id] = nowIso;
+      }
+    }
+    const stampedExperts = nextExperts.map((e) => ({
+      ...e,
+      updatedAt: e.updatedAt || nowIso,
+    }));
+    setRegisteredExperts(stampedExperts);
+    setDeletedExpertIds(nextDeletedExperts);
+    syncSnapshotRef.current = {
+      ...syncSnapshotRef.current,
+      registeredExperts: stampedExperts,
+      deletedExpertIds: nextDeletedExperts,
+    };
+    try {
+      localStorage.setItem(
+        STORAGE_KEY_REGISTERED_EXPERTS,
+        JSON.stringify(stampedExperts)
+      );
+    } catch {
+      // ignore
+    }
+    pushRecordsToCloudIfEnabled(inspections, {
+      registeredExperts: stampedExperts,
+      deletedExpertIds: nextDeletedExperts,
+    });
+  };
+
+  const handleSaveStaffSicils = (nextSicils: Record<string, string>) => {
+    setStaffSicils(nextSicils);
+    syncSnapshotRef.current = {
+      ...syncSnapshotRef.current,
+      staffSicils: nextSicils,
+    };
+    pushRecordsToCloudIfEnabled(inspections, { staffSicils: nextSicils });
+  };
 
   // ============================================================================
   // QUICK COURTROOM QUERY & NEW INSPECTION FORM STATE
   // ============================================================================
   const defaultNextDate = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 2);
-    return d.toISOString().split("T")[0];
+    return getLocalTodayIso(2);
   }, []);
 
   const [esasNo, setEsasNo] = useState("");
@@ -550,11 +824,11 @@ export default function App() {
   const [selectedTkgmMahalleId, setSelectedTkgmMahalleId] = useState<number | undefined>(
     155062
   );
-  const [baseNeighborhoodLat, setBaseNeighborhoodLat] = useState<number>(40.98521);
-  const [baseNeighborhoodLng, setBaseNeighborhoodLng] = useState<number>(37.54728);
-  const [selectedLat, setSelectedLat] = useState<number>(40.98521);
-  const [selectedLng, setSelectedLng] = useState<number>(37.54728);
-  const [selectedCorridor, setSelectedCorridor] = useState<string>("Ilıca - İslamdağ Vadisi");
+  const [baseNeighborhoodLat, setBaseNeighborhoodLat] = useState<number>(40.9952);
+  const [baseNeighborhoodLng, setBaseNeighborhoodLng] = useState<number>(37.4466);
+  const [selectedLat, setSelectedLat] = useState<number>(40.9952);
+  const [selectedLng, setSelectedLng] = useState<number>(37.4466);
+  const [selectedCorridor, setSelectedCorridor] = useState<string>("Saraytepe - Kabakdağı Hattı");
 
   // Ada / Parsel / Bağımsız Bölüm No & TKGM Kadastro Taşınmaz Sınır State (Örnek veri olmadan temiz başlar)
   const [adaNo, setAdaNo] = useState<string>("");
@@ -1995,8 +2269,8 @@ export default function App() {
       inspections.filter((r) => r.date === date && r.status !== "iptal_edildi");
 
     try {
-      if (!window.location.protocol.startsWith("http")) {
-        throw new Error("Local file mode");
+      if (isStaticOnlyHost()) {
+        throw new Error("Static host mode");
       }
       const res = await fetch("/api/optimize-route", {
         method: "POST",
@@ -2034,6 +2308,7 @@ export default function App() {
         }),
       });
 
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data.analysis) {
         setAiAnalysisResult(data.analysis);
@@ -2177,6 +2452,7 @@ export default function App() {
         createdByTitle: userProfile.title,
         deviceType: detectedDeviceType,
         createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       };
     } else {
       const cleanAda = adaNo.trim() || undefined;
@@ -2315,6 +2591,7 @@ export default function App() {
         createdByTitle: userProfile.title,
         deviceType: detectedDeviceType,
         createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       };
     }
 
@@ -2373,6 +2650,7 @@ export default function App() {
 
   // Verilmiş (kayıtlı) bir keşfin tüm detaylarını düzenleyip kaydetme
   const handleSaveEditedInspection = (updatedRecord: InspectionRecord) => {
+    const nowIso = new Date().toISOString();
     const actor = formatUserProfileCreator(userProfile, autoDetectedDeviceLabel);
     const nextHistory: InspectionAuditEntry[] = [
       {
@@ -2386,12 +2664,31 @@ export default function App() {
     const enrichedRecord: InspectionRecord = {
       ...updatedRecord,
       historyLog: nextHistory,
+      updatedAt: nowIso,
     };
+    const nextSicils = { ...staffSicils };
+    let sicilUpdated = false;
+    const captureSicil = (n?: string, s?: string) => {
+      if (n?.trim() && s?.trim() && nextSicils[n.trim()] !== s.trim()) {
+        nextSicils[n.trim()] = s.trim();
+        sicilUpdated = true;
+      }
+    };
+    captureSicil(enrichedRecord.judgeName, enrichedRecord.judgeSicilNo);
+    captureSicil(enrichedRecord.clerkName, enrichedRecord.clerkSicilNo);
+    captureSicil(enrichedRecord.bailiffName, enrichedRecord.bailiffSicilNo);
+    if (sicilUpdated) {
+      setStaffSicils(nextSicils);
+    }
+
     const updatedList = inspections.map((rec) =>
       rec.id === enrichedRecord.id ? enrichedRecord : rec
     );
     setInspections(updatedList);
-    pushRecordsToCloudIfEnabled(updatedList);
+    pushRecordsToCloudIfEnabled(
+      updatedList,
+      sicilUpdated ? { staffSicils: nextSicils } : undefined
+    );
     setEditingInspection(null);
 
     const parcelSummary =
@@ -2432,6 +2729,7 @@ export default function App() {
   const handleSaveCompletionStaff = (e: React.FormEvent) => {
     e.preventDefault();
     if (!completingInspection) return;
+    const nowIso = new Date().toISOString();
     const cleanJudge = completionJudgeInput.trim() || undefined;
     const cleanClerk = completionClerkInput.trim() || undefined;
     const cleanBailiff = completionBailiffInput.trim() || undefined;
@@ -2460,6 +2758,7 @@ export default function App() {
         bailiffName: cleanBailiff,
         statusNote: cleanNote,
         historyLog: nextHistory,
+        updatedAt: nowIso,
       };
     });
 
@@ -2495,6 +2794,7 @@ export default function App() {
         return;
       }
     }
+    const nowIso = new Date().toISOString();
     const actor = formatUserProfileCreator(userProfile, autoDetectedDeviceLabel);
     const updated = inspections.map((rec) => {
       if (rec.id !== id) return rec;
@@ -2515,6 +2815,7 @@ export default function App() {
         status: newStatus,
         date: newDate || rec.date,
         historyLog: nextHistory,
+        updatedAt: nowIso,
       };
     });
     setInspections(updated);
@@ -2522,19 +2823,36 @@ export default function App() {
   };
 
   const handleDeleteInspection = (id: string) => {
+    const nowIso = new Date().toISOString();
     const updated = inspections.filter((r) => r.id !== id);
+    const nextDeletedIds: SyncTombstoneMap = {
+      ...deletedRecordIds,
+      [id]: nowIso,
+    };
+    setDeletedRecordIds(nextDeletedIds);
+    syncSnapshotRef.current = {
+      ...syncSnapshotRef.current,
+      records: updated,
+      deletedIds: nextDeletedIds,
+    };
     setInspections(updated);
-    pushRecordsToCloudIfEnabled(updated);
+    deleteMediaForRecord(id).catch(() => {});
+    pushRecordsToCloudIfEnabled(updated, { deletedIds: nextDeletedIds });
     setConfirmDeleteId(null);
   };
 
   const handleDownloadLocalBackup = () => {
     const payload = {
-      version: "5.5",
+      version: "6.0",
+      schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       court: "T.C. Fatsa 2. Sulh Hukuk Mahkemesi",
       inspections,
+      records: inspections,
+      deletedIds: deletedRecordIds,
       registeredExperts,
+      deletedExpertIds,
+      staffSicils,
       userProfile,
       appPrefs,
     };
@@ -2544,15 +2862,13 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `Fatsa_SHM_Kesif_Yedek_${new Date()
-      .toISOString()
-      .slice(0, 10)}.json`;
+    a.download = `Fatsa_SHM_Kesif_Yedek_${getLocalTodayIso()}.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     setFormBannerMessage(
-      `✓ Tüm keşif (${inspections.length} dosya) ve bilirkişi (${registeredExperts.length} uzman) verileriniz JSON yedek dosyası olarak indirildi.`
+      `✓ Tüm keşif (${inspections.length} dosya), bilirkişi (${registeredExperts.length} uzman), sicil ve silme bilgileri JSON yedek dosyası olarak indirildi.`
     );
     setTimeout(() => setFormBannerMessage(null), 4500);
   };
@@ -2561,7 +2877,7 @@ export default function App() {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const parsed = JSON.parse(String(reader.result || "{}"));
         const incomingRecords: InspectionRecord[] = Array.isArray(parsed)
@@ -2571,25 +2887,36 @@ export default function App() {
           : Array.isArray(parsed.records)
           ? parsed.records
           : [];
-        if (incomingRecords.length > 0) {
-          setInspections((prev) => {
-            const map = new Map<string, InspectionRecord>();
-            for (const item of prev) map.set(item.id, item);
-            for (const inc of incomingRecords) {
-              if (inc && inc.id && !isSampleInspectionRecord(inc)) {
-                map.set(inc.id, enrichLegacyRecord(inc));
-              }
-            }
-            const merged = Array.from(map.values());
-            pushRecordsToCloudIfEnabled(merged);
-            return merged;
-          });
+        const remoteBundle: Partial<CloudSyncBundle> = {
+          records: incomingRecords,
+          deletedIds: parsed?.deletedIds,
+          registeredExperts: Array.isArray(parsed?.registeredExperts)
+            ? parsed.registeredExperts
+            : undefined,
+          deletedExpertIds: parsed?.deletedExpertIds,
+          staffSicils:
+            parsed?.staffSicils && typeof parsed.staffSicils === "object"
+              ? parsed.staffSicils
+              : undefined,
+        };
+        const { bundle, stats } = applyMergedSyncBundle(remoteBundle, "merge");
+        // Yedek içinde inline Base64 medya varsa arka planda IndexedDB'ye taşı
+        const offloaded = await offloadRecordsMediaToIndexedDB(bundle.records);
+        if (offloaded.migratedCount > 0) {
+          setInspections(offloaded.records);
+          syncSnapshotRef.current = {
+            ...syncSnapshotRef.current,
+            records: offloaded.records,
+          };
         }
-        if (Array.isArray(parsed.registeredExperts) && parsed.registeredExperts.length > 0) {
-          handleSaveRegisteredExperts(parsed.registeredExperts);
-        }
+        pushRecordsToCloudIfEnabled(offloaded.records, {
+          deletedIds: bundle.deletedIds,
+          registeredExperts: bundle.registeredExperts,
+          deletedExpertIds: bundle.deletedExpertIds,
+          staffSicils: bundle.staffSicils,
+        });
         setFormBannerMessage(
-          `✓ Yedek dosyası başarıyla geri yüklendi ve mevcut kayıtlarınızla veri kaybı olmadan birleştirildi (${incomingRecords.length} kayıt işlendi).`
+          `✓ Yedek dosyası deterministik olarak birleştirildi (${stats.added} yeni, ${stats.updated} güncelleme, ${stats.deleted} silinen, ${stats.expertsMerged} bilirkişi).`
         );
         setTimeout(() => setFormBannerMessage(null), 5000);
       } catch {
@@ -2971,7 +3298,7 @@ export default function App() {
   // Mevcut keşiflerin bulunduğu ayların listesi (YYYY-MM) ve seçili ayın Excel önizleme verisi
   const availableYearMonths = useMemo(() => {
     const set = new Set<string>();
-    const nowYm = new Date().toISOString().slice(0, 7);
+    const nowYm = getLocalTodayIso().slice(0, 7);
     set.add(nowYm);
     for (const r of inspections) {
       if (r.date && r.date.length >= 7) {
@@ -3155,7 +3482,7 @@ export default function App() {
 
   const handleLoginSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (passwordInput.trim() === REQUIRED_APP_PASSWORD) {
+    if (verifyAppPassword(passwordInput)) {
       setIsAuthenticated(true);
       setAuthError(null);
       setPasswordInput("");
@@ -3309,300 +3636,50 @@ export default function App() {
     };
   }, [cloudConfig.githubToken, publishToken, publishRepoName]);
 
-  const renderGitHubPublishModal = () => {
-    if (!isPublishModalOpen) return null;
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-3 sm:p-4 backdrop-blur-xs">
-        <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl">
-          <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-4 text-white">
-            <div className="flex items-center gap-2.5">
-              <Globe className="h-5 w-5 text-indigo-400 shrink-0" />
-              <div>
-                <h2 className="text-sm sm:text-base font-bold">
-                  Projeyi GitHub &lsquo;ksf&rsquo; Reposunda Yayınla (GitHub Pages)
-                </h2>
-                <p className="text-[11px] text-slate-300">
-                  Tüm güncel proje dosyalarını GitHub hesabınızdaki &lsquo;ksf&rsquo; deposuna yükler ve GitHub Pages&rsquo;i günceller
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setIsPublishModalOpen(false)}
-              className="rounded-lg p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-            >
-              <X className="h-5 w-5" />
-            </button>
-          </div>
-
-          <form onSubmit={handlePublishToKsfGitHubPages} className="p-5 space-y-4">
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs text-indigo-950 space-y-1.5">
-              <div className="font-bold flex items-center gap-1.5">
-                <GitBranch className="h-4 w-4 text-indigo-600 shrink-0" />
-                <span>GitHub &lsquo;ksf&rsquo; Repo Güncellemesi & Canlı Paket Aktarımı</span>
-              </div>
-              <p className="text-[11px] text-slate-700 leading-relaxed">
-                <strong>TaunMilitary/ksf</strong> deponuza aktarılacak son güncellemeler:
-              </p>
-              <ul className="list-disc pl-4 text-[11px] text-slate-700 space-y-0.5">
-                <li>
-                  <strong>Yeni Keşif Ekle & Çoklu Parsel Düzeltmesi:</strong> &ldquo;Yeni Keşif Ekle&rdquo; menüsüne basıldığında parsel bilgisi tamamen boş gelir; 2. ve 3. parsel eklendiğinde 1. parselin üzerine yazma sorunu giderilmiştir.
-                </li>
-                <li>
-                  <strong>Yapay Zeka Rota & Gün Tavsiyesi Menüsü:</strong> Birden fazla mahalle ve parsel için akıllı rota ve gün planlama sekmesi eklendi.
-                </li>
-                <li>
-                  <strong>Büyük Paket (Git Blobs API) Desteği:</strong> 1.4 MB boyutundaki derlenmiş <code className="font-mono">standalone-bundle.js</code> ve tüm kaynak dosyalar GitHub Git Data Blobs API ile eksiksiz yüklenir.
-                </li>
-              </ul>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-bold text-slate-800 mb-1">
-                  1. GitHub Personal Access Token (repo yetkili) *
-                </label>
-                <div className="relative">
-                  <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="password"
-                    autoFocus={!publishToken}
-                    value={publishToken}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setPublishToken(val);
-                      try {
-                        localStorage.setItem(
-                          "fatsa_adliyesi_github_token_v1",
-                          val.trim()
-                        );
-                      } catch {
-                        // ignore
-                      }
-                      if (publishError) setPublishError(null);
-                    }}
-                    placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
-                    className="w-full rounded-lg border border-slate-300 pl-8 pr-3 py-2 text-xs font-mono text-slate-900 focus:border-indigo-600 focus:outline-none"
-                  />
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                  <span>Classic Token&rsquo;da &lsquo;repo&rsquo; kutucuğu işaretli olmalıdır.</span>
-                  <a
-                    href="https://github.com/settings/tokens/new?description=Fatsa-Kesif-ksf-Pages&scopes=repo,gist,workflow"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:underline"
-                  >
-                    <span>Token Oluştur</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-800 mb-1">
-                  2. Repo Adı *
-                </label>
-                <input
-                  type="text"
-                  value={publishRepoName}
-                  onChange={(e) => setPublishRepoName(e.target.value)}
-                  placeholder="ksf"
-                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-mono font-bold text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none"
-                />
-                <div className="mt-1 text-[10px] text-slate-500">
-                  Varsayılan: <code className="font-mono font-bold">ksf</code>
-                </div>
-              </div>
-            </div>
-
-            {publishProgress && (
-              <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs font-semibold text-indigo-900 flex items-center gap-2">
-                <Sparkles className="h-4 w-4 animate-spin text-indigo-600 shrink-0" />
-                <span>{publishProgress}</span>
-              </div>
-            )}
-
-            {publishError && (
-              <div className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-900">
-                {publishError}
-              </div>
-            )}
-
-            {publishResult && (
-              <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2 text-xs">
-                <div className="flex items-center gap-1.5 font-bold text-emerald-950 text-sm">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                  <span>
-                    Proje &lsquo;{publishResult.owner}/{publishResult.repoName}&rsquo; Reposuna Yayınlandı!
-                  </span>
-                </div>
-                <div className="space-y-1 text-slate-700">
-                  <div>
-                    🌐 <strong>Doğrudan Çalışan GitHub Pages Adresi:</strong>{" "}
-                    <a
-                      href={publishResult.pagesUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-mono font-bold text-indigo-700 underline hover:text-indigo-900 break-all"
-                    >
-                      {publishResult.pagesUrl}
-                    </a>
-                  </div>
-                  <div>
-                    📦 <strong>GitHub Kaynak Kodu Deposu:</strong>{" "}
-                    <a
-                      href={publishResult.repoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-mono text-slate-900 underline break-all"
-                    >
-                      {publishResult.repoUrl}
-                    </a>
-                  </div>
-                  <div className="text-[11px] text-slate-600 pt-1">
-                    Not: GitHub Pages güncellemesinin canlı adrese yansıması 30-60 saniye sürebilir.
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
-              <button
-                type="button"
-                onClick={() => setIsPublishModalOpen(false)}
-                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Kapat
-              </button>
-              <button
-                type="submit"
-                disabled={isPublishingKsf}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
-              >
-                <Globe className="h-4 w-4" />
-                <span>
-                  {isPublishingKsf
-                    ? "GitHub 'ksf' Reposuna Yayınlanıyor..."
-                    : "Şimdi 'ksf' Reposunda Yayınla & Güncelle"}
-                </span>
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-    );
-  };
+  const renderGitHubPublishModal = () => (
+    <GitHubPublishModal
+      isOpen={isPublishModalOpen}
+      onClose={() => setIsPublishModalOpen(false)}
+      publishToken={publishToken}
+      onChangePublishToken={(val) => {
+        setPublishToken(val);
+        try {
+          localStorage.setItem("fatsa_adliyesi_github_token_v1", val.trim());
+        } catch {
+          // ignore
+        }
+        if (publishError) setPublishError(null);
+      }}
+      publishRepoName={publishRepoName}
+      onChangePublishRepoName={setPublishRepoName}
+      isPublishingKsf={isPublishingKsf}
+      publishProgress={publishProgress}
+      publishError={publishError}
+      publishResult={publishResult}
+      onSubmit={handlePublishToKsfGitHubPages}
+    />
+  );
 
   // ============================================================================
-  // AÇILIŞ GÜVENLİK ŞİFRE EKRANI ("Fatsa2.SHM52")
+  // AÇILIŞ GÜVENLİK ŞİFRE EKRANI (SHA-256)
   // ============================================================================
   if (!isAuthenticated) {
     return (
-      <div className="min-h-screen flex flex-col justify-between bg-slate-900 text-slate-100 p-4 sm:p-6">
-        <div className="flex-1 flex items-center justify-center">
-          <div className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-800/90 shadow-2xl backdrop-blur-md">
-            {/* Kurumsal Başlık Şeridi */}
-            <div className="border-b border-slate-700 bg-slate-950/70 px-6 py-5 text-center space-y-2">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400">
-                <ShieldCheck className="h-6 w-6" />
-              </div>
-              <div className="text-[11px] font-bold uppercase tracking-widest text-emerald-400">
-                T.C. FATSA ADLİYESİ · SULH HUKUK MAHKEMESİ
-              </div>
-              <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-                Akıllı Keşif Planlama & CBS Sistemi
-              </h1>
-              <p className="text-xs text-slate-400">
-                Fatsa, Çamaş ve Çatalpınar İlçeleri Yargı Çevresi Güvenli Giriş Kapısı
-              </p>
-            </div>
-
-            {/* Şifre Giriş Formu */}
-            <form onSubmit={handleLoginSubmit} className="p-6 space-y-4">
-              <div>
-                <label
-                  htmlFor="court-password-input"
-                  className="block text-xs font-bold text-slate-200 mb-1.5"
-                >
-                  Mahkeme Erişim Şifresi
-                </label>
-                <div className="relative">
-                  <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                  <input
-                    id="court-password-input"
-                    type={showPassword ? "text" : "password"}
-                    autoFocus={!isPublishModalOpen}
-                    value={passwordInput}
-                    onChange={(e) => {
-                      setPasswordInput(e.target.value);
-                      if (authError) setAuthError(null);
-                    }}
-                    placeholder="Erişim şifresini giriniz..."
-                    className="w-full rounded-xl border border-slate-600 bg-slate-900/90 pl-10 pr-10 py-2.5 text-sm font-mono text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-400/20"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                    title={showPassword ? "Şifreyi Gizle" : "Şifreyi Göster"}
-                  >
-                    {showPassword ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {authError && (
-                <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-3.5 py-2.5 text-xs font-medium text-rose-200">
-                  {authError}
-                </div>
-              )}
-
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
-                <input
-                  type="checkbox"
-                  checked={rememberDeviceAuth}
-                  onChange={(e) => setRememberDeviceAuth(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
-                />
-                <span>Bu cihazda oturumu açık tut (Beni hatırla)</span>
-              </label>
-
-              <button
-                type="submit"
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition-colors hover:bg-emerald-400"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                <span>Sisteme Güvenli Giriş Yap</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setIsPublishModalOpen(true)}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-400/50 bg-indigo-600/90 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-indigo-500"
-              >
-                <Globe className="h-3.5 w-3.5" />
-                <span>Dosyaları GitHub &lsquo;ksf&rsquo; Hesabımda Yayınla</span>
-              </button>
-
-              <div className="border-t border-slate-700/80 pt-3 flex items-center justify-between text-[11px] text-slate-400">
-                <span>Yetkili Birim: Fatsa Sulh Hukuk Kalemi</span>
-                <span className="font-mono text-emerald-400">CBS v5.2</span>
-              </div>
-            </form>
-          </div>
-        </div>
-
-        <footer className="text-center text-xs text-slate-500 py-2">
-          T.C. Fatsa Adliyesi (Fatsa · Çamaş · Çatalpınar) — Yetkisiz erişim güvenlik politikası gereği kısıtlanmıştır.
-        </footer>
-
-        {renderGitHubPublishModal()}
-      </div>
+      <LoginScreen
+        passwordInput={passwordInput}
+        showPassword={showPassword}
+        rememberDeviceAuth={rememberDeviceAuth}
+        authError={authError}
+        onChangePassword={(val) => {
+          setPasswordInput(val);
+          if (authError) setAuthError(null);
+        }}
+        onToggleShowPassword={() => setShowPassword((prev) => !prev)}
+        onChangeRemember={setRememberDeviceAuth}
+        onSubmit={handleLoginSubmit}
+        onOpenPublishModal={() => setIsPublishModalOpen(true)}
+        publishModalNode={renderGitHubPublishModal()}
+      />
     );
   }
 
@@ -3611,7 +3688,7 @@ export default function App() {
       {/* ====================================================================
           TOP BAR CONTRACT: Responsive 3 Zones + Theme Switcher & Notification Center
          ==================================================================== */}
-      <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-800 bg-[#101820] px-3 py-2.5 text-white sm:px-5 sm:gap-4">
+      <header className="sticky top-0 z-30 flex items-center justify-between gap-1.5 border-b border-slate-800 bg-[#101820] px-2.5 py-2.5 text-white sm:px-3.5 xl:px-4 xl:gap-2.5">
         {/* Mobile Quick Home Button (only on small screens since top-left title is removed) */}
         <button
           type="button"
@@ -3623,10 +3700,10 @@ export default function App() {
         </button>
 
         {/* Desktop Navigation Links */}
-        <nav className="hidden md:flex items-center gap-2.5 lg:gap-4 text-xs font-medium text-slate-300 overflow-x-auto">
+        <nav className="hidden md:flex flex-1 min-w-0 items-center gap-1.5 lg:gap-2 xl:gap-2.5 text-[11px] xl:text-xs font-medium text-slate-300 overflow-x-auto">
           <button
             onClick={() => setActiveTab("ana_sayfa")}
-            className={`flex items-center gap-1.5 py-1 transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1 py-1 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === "ana_sayfa"
                 ? "text-white font-bold underline decoration-[#63B5B0] decoration-2 underline-offset-8"
                 : "hover:text-white"
@@ -3665,8 +3742,9 @@ export default function App() {
                 ? "text-white font-bold underline decoration-[#63B5B0] decoration-2 underline-offset-8"
                 : "hover:text-white"
             }`}
+            title="Harita & TKGM"
           >
-            Harita & TKGM
+            Harita<span className="hidden 2xl:inline"> &amp; TKGM</span>
           </button>
           <button
             onClick={() => handleOpenNewInspectionTab()}
@@ -3681,18 +3759,21 @@ export default function App() {
           {/* MOR MENÜ: Keşif Zaptı Hazırla */}
           <button
             onClick={() => setActiveTab("kesif_zapti")}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-all whitespace-nowrap shrink-0 shadow-xs ${
+            title="Keşif Zaptı Hazırla"
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] xl:text-xs font-bold transition-all whitespace-nowrap shrink-0 shadow-xs ${
               activeTab === "kesif_zapti"
                 ? "border-purple-300 bg-purple-600 text-white ring-2 ring-purple-400/40"
                 : "border-purple-400/60 bg-purple-700/90 text-purple-100 hover:bg-purple-600 hover:text-white"
             }`}
           >
             <FileText className="h-3.5 w-3.5 text-purple-200" />
-            <span>Keşif Zaptı Hazırla</span>
+            <span>
+              Keşif Zaptı<span className="hidden 2xl:inline"> Hazırla</span>
+            </span>
           </button>
           <button
             onClick={() => setActiveTab("bilirkisiler")}
-            className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] xl:text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
               activeTab === "bilirkisiler"
                 ? "border-purple-300 bg-purple-600 text-white ring-2 ring-purple-400/40"
                 : "border-purple-500/40 bg-purple-950/70 text-purple-200 hover:bg-purple-800 hover:text-white"
@@ -3703,14 +3784,17 @@ export default function App() {
           </button>
           <button
             onClick={() => setActiveTab("istatistikler")}
-            className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+            title="Rapor & İstatistik"
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] xl:text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
               activeTab === "istatistikler"
                 ? "border-emerald-300 bg-[#246B73] text-white ring-2 ring-emerald-400/40"
                 : "border-emerald-500/40 bg-emerald-950/60 text-emerald-200 hover:bg-emerald-800 hover:text-white"
             }`}
           >
             <BarChart3 className="h-3.5 w-3.5 text-emerald-300" />
-            <span>Rapor & İstatistik</span>
+            <span>
+              <span className="hidden 2xl:inline">Rapor &amp; </span>İstatistik
+            </span>
           </button>
           <button
             onClick={() => setActiveTab("ai_rota")}
@@ -3763,7 +3847,7 @@ export default function App() {
             ) : (
               <Monitor className="h-3.5 w-3.5 text-sky-400" />
             )}
-            <span className="hidden xl:inline">
+            <span className="hidden 2xl:inline">
               {appPrefs.themeMode === "dark"
                 ? "Koyu"
                 : appPrefs.themeMode === "light"
@@ -3900,7 +3984,7 @@ export default function App() {
             title="Kullanıcı Profili, Tema ve Yedekleme Ayarları"
           >
             <Settings className="h-3.5 w-3.5 text-[#63B5B0] shrink-0" />
-            <span className="hidden xl:inline truncate max-w-[115px]">
+            <span className="hidden 2xl:inline truncate max-w-[115px]">
               {userProfile.fullName.trim()
                 ? userProfile.fullName
                 : "Ayarlar"}
@@ -3915,11 +3999,11 @@ export default function App() {
               }
               setIsPublishModalOpen(true);
             }}
-            className="hidden sm:flex items-center gap-1 rounded-lg border border-indigo-400/50 bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-500 whitespace-nowrap"
+            className="hidden sm:flex items-center gap-1 rounded-lg border border-indigo-400/50 bg-indigo-600 px-2 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-500 whitespace-nowrap"
             title="Projeyi GitHub Hesabınızdaki 'ksf' Reposunda Yayınla (GitHub Pages)"
           >
             <Globe className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden lg:inline">ksf Yayınla</span>
+            <span className="hidden 2xl:inline">ksf Yayınla</span>
           </button>
 
           <button
@@ -3946,6 +4030,23 @@ export default function App() {
           MAIN WORKSPACE CONTENT
          ==================================================================== */}
       <main className="mx-auto w-full max-w-[1360px] flex-1 px-3.5 py-4 sm:px-6 sm:py-6 space-y-5">
+        {storageWarningBanner && (
+          <div
+            role="alert"
+            className="flex items-center justify-between rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-900"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+              <span>{storageWarningBanner}</span>
+            </div>
+            <button
+              onClick={() => setStorageWarningBanner(null)}
+              className="text-rose-700 hover:underline ml-2 shrink-0"
+            >
+              Tamam
+            </button>
+          </div>
+        )}
         {formBannerMessage && (
           <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900">
             <div className="flex items-center gap-2">
@@ -6030,6 +6131,7 @@ export default function App() {
                     { key: "yola_cikildi", label: `Yola Çıkıldı (${statusCounts.yola_cikildi})` },
                     { key: "kesif_basladi", label: `Keşif Başladı (${statusCounts.kesif_basladi})` },
                     { key: "yapildi", label: `Yapıldı (${statusCounts.yapildi})` },
+                    { key: "zapt_bekliyor", label: `Zapt Bekliyor (${statusCounts.zapt_bekliyor})` },
                     { key: "ertelendi", label: `Ertelendi (${statusCounts.ertelendi})` },
                     { key: "iptal_edildi", label: `İptal (${statusCounts.iptal_edildi})` },
                   ] as { key: string; label: string }[]
@@ -6065,6 +6167,8 @@ export default function App() {
                     setAgendaDistrictFilter("Tümü");
                     setAgendaStatusFilter("Tümü");
                     setAgendaCaseFilter("Tümü");
+                    setAgendaDateFrom("");
+                    setAgendaDateTo("");
                   }}
                   className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700"
                 >
@@ -6869,7 +6973,12 @@ export default function App() {
             }
             deviceType={detectedDeviceType}
             onAddRecordsBatch={(newBatch) => {
-              const updated = [...inspections, ...newBatch];
+              const nowIso = new Date().toISOString();
+              const stampedBatch = newBatch.map((rec) => ({
+                ...rec,
+                updatedAt: rec.updatedAt || nowIso,
+              }));
+              const updated = [...inspections, ...stampedBatch];
               setInspections(updated);
               pushRecordsToCloudIfEnabled(updated);
             }}
@@ -6882,14 +6991,21 @@ export default function App() {
           <InspectionMinutesView
             inspections={inspections}
             registeredExperts={registeredExperts}
+            staffSicils={staffSicils}
             initialSubTab={
               activeTab === "bilirkisiler" ? "bilirkisiler" : "zapt"
             }
             preselectedRecordId={preselectedMinutesRecordId}
             onSaveRegisteredExperts={handleSaveRegisteredExperts}
+            onSaveStaffSicils={handleSaveStaffSicils}
             onUpdateInspectionsBatch={(updatedList) => {
-              setInspections(updatedList);
-              pushRecordsToCloudIfEnabled(updatedList);
+              const nowIso = new Date().toISOString();
+              const stamped = updatedList.map((r) => {
+                const prev = inspections.find((p) => p.id === r.id);
+                return prev && prev !== r ? { ...r, updatedAt: nowIso } : r;
+              });
+              setInspections(stamped);
+              pushRecordsToCloudIfEnabled(stamped);
             }}
           />
         )}
@@ -6906,388 +7022,33 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 5: AYARLAR (KULLANICI ADI, UNVAN SEÇİMİ VE BULUT SENKRONİZASYON) */}
+        {/* VIEW 5: AYARLAR (SHA-256 ŞİFRE, INDEXEDDB MEDYA, BULUT & PROFİL) */}
         {activeTab === "ayarlar" && (
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
-            {/* Left 7 Columns: User Identity & Title Settings */}
-            <div className="lg:col-span-7 app-card p-5 sm:p-6 space-y-5">
-              <div className="border-b border-slate-200 pb-4">
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-[#246B73]/12 px-2.5 py-0.5 text-[11px] font-bold text-[#246B73] mb-1.5">
-                  <UserCheck className="h-3.5 w-3.5" />
-                  <span>Kalem & Heyet Profil Yönetimi</span>
-                </span>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-base sm:text-lg font-bold text-slate-900">
-                    Kullanıcı Profili & Unvan Ayarları
-                  </h1>
-                </div>
-                <p className="text-xs text-slate-500 mt-1">
-                  Burada belirlediğiniz Ad Soyad ve Unvan (Hakim, Zabıt Katibi, Mübaşir, Yazı İşleri Müdürü), yeni eklediğiniz tüm keşiflerde <strong>"Keşfi Ekleyen Kişi"</strong> olarak otomatik kullanılır.
-                </p>
-              </div>
-
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-xs font-bold text-slate-800 mb-1.5">
-                    1. Görev / Unvan Seçiniz *
-                  </label>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    {USER_TITLE_OPTIONS.map((tOpt) => {
-                      const isSelected = userProfile.title === tOpt.title;
-                      return (
-                        <button
-                          key={tOpt.title}
-                          type="button"
-                          onClick={() =>
-                            handleSaveUserProfile({
-                              ...userProfile,
-                              title: tOpt.title,
-                            })
-                          }
-                          className={`flex items-center gap-2 rounded-xl border p-3 text-left text-xs font-bold transition-all ${
-                            isSelected
-                              ? "border-[#246B73] bg-[#246B73]/10 text-slate-900 ring-2 ring-[#246B73]/20"
-                              : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
-                          }`}
-                        >
-                          <span className="text-base">{tOpt.icon}</span>
-                          <div>
-                            <div>{tOpt.title}</div>
-                            <div className="text-[10px] font-normal text-slate-500">
-                              {tOpt.description}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-800 mb-1">
-                      2. Adınız ve Soyadınız *
-                    </label>
-                    <input
-                      type="text"
-                      value={userProfile.fullName}
-                      onChange={(e) =>
-                        handleSaveUserProfile({
-                          ...userProfile,
-                          fullName: e.target.value,
-                        })
-                      }
-                      placeholder="Örn: Ahmet Yılmaz"
-                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 focus:border-[#246B73] focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-800 mb-1">
-                      3. Sicil Numarası (İsteğe Bağlı)
-                    </label>
-                    <input
-                      type="text"
-                      value={userProfile.sicilNo || ""}
-                      onChange={(e) =>
-                        handleSaveUserProfile({
-                          ...userProfile,
-                          sicilNo: e.target.value,
-                        })
-                      }
-                      placeholder="Örn: ab123456"
-                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm font-mono text-slate-900 focus:border-[#246B73] focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-800 mb-1">
-                    4. Görevli Mahkeme / Kalem Birimi
-                  </label>
-                  <input
-                    type="text"
-                    value={userProfile.courtUnit || ""}
-                    onChange={(e) =>
-                      handleSaveUserProfile({
-                        ...userProfile,
-                        courtUnit: e.target.value,
-                      })
-                    }
-                    placeholder="Örn: Fatsa Sulh Hukuk Mahkemesi Kalemi"
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-[#246B73] focus:outline-none"
-                  />
-                </div>
-
-                <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs font-medium text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={userProfile.includeDeviceName}
-                    onChange={(e) =>
-                      handleSaveUserProfile({
-                        ...userProfile,
-                        includeDeviceName: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 rounded border-slate-300 text-[#246B73] focus:ring-[#246B73]"
-                  />
-                  <span>
-                    Keşfi ekleyen kişi bilgisinin yanına bilgisayar/telefon adını da ekle ({autoDetectedDeviceLabel || "Cihaz Adı"})
-                  </span>
-                </label>
-
-                <div className="rounded-xl border border-[#246B73]/30 bg-[#246B73]/8 p-3.5 space-y-1">
-                  <div className="text-[11px] font-bold text-[#246B73] uppercase">
-                    KEŞİFLERDE GÖRÜNECEK AKTİF EKLEYEN KİŞİ BİLGİSİ:
-                  </div>
-                  <div className="text-sm font-bold text-slate-900 font-mono">
-                    {formatUserProfileCreator(
-                      userProfile,
-                      autoDetectedDeviceLabel
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleSaveUserProfile(userProfile);
-                      setFormBannerMessage(
-                        `Kullanıcı ayarları kaydedildi: ${formatUserProfileCreator(
-                          userProfile,
-                          autoDetectedDeviceLabel
-                        )}`
-                      );
-                      setTimeout(() => setFormBannerMessage(null), 4000);
-                    }}
-                    className="rounded-xl bg-[#246B73] px-4 py-2 text-xs font-bold text-white hover:opacity-95"
-                  >
-                    ✓ Ayarları Kaydet & Uygula
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Right 5 Columns: Cloud Sync & GitHub / Google Apps Script Shortcut */}
-            <div className="lg:col-span-5 app-card p-5 sm:p-6 space-y-4">
-              <div className="border-b border-slate-200 pb-3">
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-[#246B73]/12 px-2.5 py-0.5 text-[11px] font-bold text-[#246B73] mb-1.5">
-                  <Cloud className="h-3.5 w-3.5" />
-                  <span>Bulut Eşitleme, Tema & Veri Yedekleme</span>
-                </span>
-                <div className="flex items-center gap-2">
-                  <h2 className="text-base font-bold text-slate-900">
-                    Bulut Senkronizasyon (GitHub & Google E-Tablolar)
-                  </h2>
-                </div>
-                <p className="text-xs text-slate-500 mt-1">
-                  Google Apps Script'te <em>"Google hesabı olan herkes"</em> kısıtlamasına takılmadan çalışmak için <strong>GitHub Gist / Repo Senkronizasyonu</strong> veya <strong>Google Oturumlu Köprü</strong> kullanabilirsiniz.
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-700">
-                    Aktif Senkronizasyon Yöntemi:
-                  </span>
-                  <span className="rounded bg-[#1B2733] px-2 py-0.5 font-mono text-[11px] font-bold text-[#63B5B0]">
-                    {cloudConfig.mode === "github"
-                      ? `GitHub (${cloudConfig.githubSyncType === "repo" ? "Repository" : "Gist"})`
-                      : "Google Apps Script"}
-                  </span>
-                </div>
-                {cloudConfig.lastSyncAt && (
-                  <div className="text-[11px] text-slate-600">
-                    Son Eşitleme: <strong>{cloudConfig.lastSyncAt}</strong>
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setIsCloudModalOpen(true)}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1B2733] px-4 py-2.5 text-xs font-bold text-white hover:opacity-95"
-              >
-                <Cloud className="h-4 w-4 text-[#63B5B0]" />
-                <span>
-                  GitHub & Google Apps Script Senkronizasyon Ayarlarını Aç
-                </span>
-              </button>
-
-              {/* GitHub 'ksf' Repository & GitHub Pages Yayınlama Bölümü */}
-              <div className="border-t border-slate-200 pt-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Globe className="h-5 w-5 text-indigo-600" />
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900">
-                    GitHub &lsquo;ksf&rsquo; Reposunda Yayınla (GitHub Pages)
-                  </h3>
-                </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Projeyi GitHub hesabınızdaki <strong>ksf</strong> isimli depoya yükler ve <strong>GitHub Pages</strong> özelliğini otomatik aktifleştirerek doğrudan <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px]">https://&lt;kullanici&gt;.github.io/ksf/</code> adresinden çalışmasını sağlar.
-                </p>
-
-                {publishResult && (
-                  <div className="rounded-xl border border-emerald-300 bg-emerald-50/90 p-3 text-xs space-y-1.5">
-                    <div className="font-bold text-emerald-950 flex items-center gap-1.5">
-                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                      <span>GitHub &lsquo;{publishResult.repoName}&rsquo; Deposu Yayında!</span>
-                    </div>
-                    <div className="text-[11px] text-slate-700">
-                      <strong>GitHub Pages Adresi:</strong>{" "}
-                      <a
-                        href={publishResult.pagesUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-mono font-bold text-indigo-700 underline hover:text-indigo-900 break-all"
-                      >
-                        {publishResult.pagesUrl}
-                      </a>
-                    </div>
-                    <div className="text-[11px] text-slate-700">
-                      <strong>GitHub Repo:</strong>{" "}
-                      <a
-                        href={publishResult.repoUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-mono text-slate-800 underline hover:text-slate-950 break-all"
-                      >
-                        {publishResult.repoUrl}
-                      </a>
-                    </div>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!publishToken && cloudConfig.githubToken) {
-                      setPublishToken(cloudConfig.githubToken);
-                    }
-                    setIsPublishModalOpen(true);
-                  }}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-indigo-700 shadow-xs"
-                >
-                  <GitBranch className="h-4 w-4" />
-                  <span>
-                    Projeyi GitHub &lsquo;ksf&rsquo; Reposunda Yayınla (GitHub Pages)
-                  </span>
-                </button>
-              </div>
-
-              {/* Görünüm, Tema (Açık / Koyu / Sistem) & Yazı Boyutu (Bölüm 4 & 19) */}
-              <div className="border-t border-slate-200 pt-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Sun className="h-4 w-4 text-[#246B73]" />
-                  <h3 className="text-sm font-bold text-slate-900">
-                    Görünüm, Tema & Yazı Boyutu Ayarları
-                  </h3>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: "light", label: "Açık Tema", icon: <Sun className="h-3.5 w-3.5" /> },
-                      { id: "dark", label: "Koyu Tema", icon: <Moon className="h-3.5 w-3.5" /> },
-                      { id: "system", label: "Sistem Teması", icon: <Monitor className="h-3.5 w-3.5" /> },
-                    ] as { id: ThemePreference; label: string; icon: React.ReactNode }[]
-                  ).map((tm) => (
-                    <button
-                      key={tm.id}
-                      type="button"
-                      onClick={() => handleUpdateAppPrefs({ themeMode: tm.id })}
-                      className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition-all ${
-                        appPrefs.themeMode === tm.id
-                          ? "border-[#246B73] bg-[#246B73] text-white"
-                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
-                      }`}
-                    >
-                      {tm.icon}
-                      <span>{tm.label}</span>
-                    </button>
-                  ))}
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Yazı Boyutu & Yoğunluk:
-                  </label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(
-                      [
-                        { id: "compact", label: "Kompakt" },
-                        { id: "normal", label: "Standart" },
-                        { id: "large", label: "Büyük (Saha)" },
-                      ] as { id: FontScalePreference; label: string }[]
-                    ).map((fs) => (
-                      <button
-                        key={fs.id}
-                        type="button"
-                        onClick={() => handleUpdateAppPrefs({ fontScale: fs.id })}
-                        className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-all ${
-                          appPrefs.fontScale === fs.id
-                            ? "border-[#246B73] bg-teal-50 text-teal-950 font-bold"
-                            : "border-slate-200 bg-white text-slate-700"
-                        }`}
-                      >
-                        {fs.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Yerel Veri Yedekleme & Geri Yükleme (Bölüm 19 & 21) */}
-              <div className="border-t border-slate-200 pt-4 space-y-2.5">
-                <div className="flex items-center gap-2">
-                  <Download className="h-4 w-4 text-emerald-600" />
-                  <h3 className="text-sm font-bold text-slate-900">
-                    Tam Veri Yedekleme & Geri Yükleme (.JSON)
-                  </h3>
-                </div>
-                <p className="text-[11px] text-slate-500">
-                  Mevcut tüm keşif kayıtlarını ({inspections.length} dosya), bilirkişi listesini ({registeredExperts.length} uzman) ve profil ayarlarınızı cihazınıza yedekleyebilir veya yedekten geri yükleyebilirsiniz.
-                </p>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={handleDownloadLocalBackup}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#16845B] px-3 py-2 text-xs font-bold text-white hover:opacity-95"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>JSON Yedeği İndir</span>
-                  </button>
-                  <label className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">
-                    <Upload className="h-3.5 w-3.5 text-blue-600" />
-                    <span>Yedekten Geri Yükle</span>
-                    <input
-                      type="file"
-                      accept=".json,application/json"
-                      onChange={handleRestoreLocalBackup}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-              </div>
-
-              {/* Oturum Güvenliği & Şifre Kilitleme */}
-              <div className="border-t border-slate-200 pt-4 flex items-center justify-between gap-2">
-                <div className="text-xs text-slate-600">
-                  <div className="font-bold text-slate-800">Açılış Şifre Koruması Aktif</div>
-                  <div className="text-[11px] text-slate-500">
-                    Giriş Şifresi: <code className="font-mono font-bold text-slate-800">Fatsa2.SHM52</code>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleLockApp}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-800 hover:bg-rose-100"
-                >
-                  <Lock className="h-3.5 w-3.5" />
-                  <span>Ekranı Kilitle</span>
-                </button>
-              </div>
-            </div>
-          </div>
+          <SettingsView
+            userProfile={userProfile}
+            autoDetectedDeviceLabel={autoDetectedDeviceLabel}
+            onSaveUserProfile={handleSaveUserProfile}
+            onShowBanner={(msg, durationMs = 4500) => {
+              setFormBannerMessage(msg);
+              setTimeout(() => setFormBannerMessage(null), durationMs);
+            }}
+            cloudConfig={cloudConfig}
+            onOpenCloudModal={() => setIsCloudModalOpen(true)}
+            publishResult={publishResult}
+            onOpenPublishModal={() => {
+              if (!publishToken && cloudConfig.githubToken) {
+                setPublishToken(cloudConfig.githubToken);
+              }
+              setIsPublishModalOpen(true);
+            }}
+            appPrefs={appPrefs}
+            onUpdateAppPrefs={handleUpdateAppPrefs}
+            inspectionsCount={inspections.length}
+            registeredExpertsCount={registeredExperts.length}
+            onDownloadLocalBackup={handleDownloadLocalBackup}
+            onRestoreLocalBackup={handleRestoreLocalBackup}
+            onLockApp={handleLockApp}
+          />
         )}
       </main>
 
@@ -7482,344 +7243,28 @@ export default function App() {
       {/* ====================================================================
           PDF EXPORT MODAL (Günlük, Haftalık veya Aylık Dışa Aktarma)
          ==================================================================== */}
-      {isPdfModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-4 py-3 sm:px-6 sm:py-4 text-white">
-              <div className="flex items-center gap-2">
-                <FileDown className="h-5 w-5 text-emerald-400" />
-                <div>
-                  <h2 className="text-sm sm:text-base font-semibold">
-                    Keşif Programını PDF Olarak İndir
-                  </h2>
-                  <p className="text-[11px] text-slate-300">
-                    Fatsa, Çamaş ve Çatalpınar resmi keşif programı (Ada/Parsel cetvelli)
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => setIsPdfModalOpen(false)}
-                className="rounded-lg p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="p-4 sm:p-6 space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-                  1. Rapor Kapsamı
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: "daily", label: "Günlük PDF", sub: "Tek gün" },
-                      { id: "weekly", label: "Haftalık PDF", sub: "Hafta planı" },
-                      { id: "monthly", label: "Aylık PDF", sub: "Tüm ay" },
-                    ] as { id: PdfExportPeriod; label: string; sub: string }[]
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setPdfPeriod(item.id)}
-                      className={`rounded-lg border p-2 sm:p-2.5 text-left transition-all ${
-                        pdfPeriod === item.id
-                          ? "border-emerald-600 bg-emerald-50/60 ring-2 ring-emerald-500/20"
-                          : "border-slate-200 bg-white hover:border-slate-300"
-                      }`}
-                    >
-                      <div className="text-xs font-bold text-slate-900">
-                        {item.label}
-                      </div>
-                      <div className="text-[10px] text-slate-500">{item.sub}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-800 mb-1">
-                  2. Referans Tarih
-                </label>
-                <input
-                  type="date"
-                  value={pdfReferenceDate}
-                  onChange={(e) => setPdfReferenceDate(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
-                />
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
-                <div className="font-bold text-slate-900">
-                  {pdfPreviewData.title}
-                </div>
-                <div className="text-slate-600">{pdfPreviewData.subtitle}</div>
-                <div className="font-mono text-emerald-700 font-semibold pt-1">
-                  Rapordaki dosya sayısı: {pdfPreviewData.filtered.length} Adet Keşif
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
-              <button
-                type="button"
-                onClick={() => setIsPdfModalOpen(false)}
-                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Vazgeç
-              </button>
-              <button
-                type="button"
-                disabled={isGeneratingPdf}
-                onClick={() => handleRunPdfExport()}
-                className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-              >
-                <FileDown className="h-4 w-4" />
-                {isGeneratingPdf ? "Hazırlanıyor..." : "PDF İndir"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <PdfExportModal
+        isOpen={isPdfModalOpen}
+        onClose={() => setIsPdfModalOpen(false)}
+        pdfPeriod={pdfPeriod}
+        onChangePeriod={setPdfPeriod}
+        pdfReferenceDate={pdfReferenceDate}
+        onChangeReferenceDate={setPdfReferenceDate}
+        pdfPreviewData={pdfPreviewData}
+        isGeneratingPdf={isGeneratingPdf}
+        onExport={() => handleRunPdfExport()}
+      />
 
       {/* ====================================================================
-          GÜNLÜK KEŞİF GÜZERGAHI PAYLAŞIM MODALI (Çıkış Noktası, Duraklar, Varış ve Dosya Numaraları)
+          GÜNLÜK KEŞİF GÜZERGAHI PAYLAŞIM MODALI
          ==================================================================== */}
-      {shareRouteDate && shareRouteData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-3 sm:p-4 backdrop-blur-xs">
-          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-4 py-3 sm:px-6 sm:py-4 text-white shrink-0">
-              <div className="flex items-center gap-2.5">
-                <Share2 className="h-5 w-5 text-emerald-400 shrink-0" />
-                <div>
-                  <h2 className="text-sm sm:text-base font-bold">
-                    Günlük Keşif Güzergahı & Durak Listesi Paylaşımı
-                  </h2>
-                  <p className="text-[11px] text-slate-300">
-                    {shareRouteData.formattedDate} · Çıkış Noktası, Sıralı Duraklar, Dosya Numaraları ve Varış Noktası
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => setShareRouteDate(null)}
-                className="rounded-lg p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Modal Body */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
-              {/* Visual Route Timeline (Çıkış -> Duraklar -> Varış) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
-                {/* Departure Node */}
-                <div className="flex items-start gap-3">
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-xs text-white font-bold">
-                    🏛️
-                  </div>
-                  <div className="text-xs">
-                    <div className="font-bold text-emerald-800 uppercase tracking-wide text-[10px]">
-                      ÇIKIŞ NOKTASI (Tahmini Hareket: {shareRouteData.suggestedDepartureTime})
-                    </div>
-                    <div className="font-bold text-slate-900">
-                      {FATSA_COURTHOUSE.name}
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      {FATSA_COURTHOUSE.address}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Intermediate Stops */}
-                <div className="ml-3.5 border-l-2 border-dashed border-emerald-500 pl-5 space-y-2.5 py-1">
-                  {shareRouteData.records.map((rec, idx) => {
-                    const cMeta = getCaseTypeVisualMeta(rec.caseType);
-                    const adaParselStr = formatAdaParselLabel(rec);
-                    const addressStr = formatAddressLabel(rec);
-                    return (
-                      <div
-                        key={rec.id}
-                        className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs shadow-2xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
-                              {idx + 1}. DURAK · {rec.time}
-                            </span>
-                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-950">
-                              Dosya: {rec.esasNo}
-                            </span>
-                            <span
-                              style={{
-                                backgroundColor: cMeta.badgeBg,
-                                color: cMeta.badgeText,
-                              }}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold"
-                            >
-                              <span>{cMeta.icon}</span>
-                              <span>{rec.caseType}</span>
-                            </span>
-                          </div>
-                          <span className="font-mono text-[11px] font-semibold text-slate-700">
-                            {rec.distanceKm} km (~{rec.durationMin} dk)
-                          </span>
-                        </div>
-
-                        <div className="mt-1 font-bold text-slate-900">
-                          Varış: [{rec.district}] {rec.neighborhood}
-                          {adaParselStr && (
-                            <span className="ml-1.5 font-mono text-amber-800">
-                              ({adaParselStr}
-                              {rec.yuzolcumuM2
-                                ? ` · ${formatAreaM2(rec.yuzolcumuM2)} m²`
-                                : ""}
-                              )
-                            </span>
-                          )}
-                          {addressStr && (
-                            <span className="ml-1.5 text-teal-800">
-                              (🏠 {addressStr})
-                            </span>
-                          )}
-                        </div>
-
-                        {rec.parcels && rec.parcels.length > 1 && (
-                          <div className="mt-1 flex flex-wrap gap-1">
-                            {rec.parcels.map((p, pIdx) => (
-                              <span
-                                key={p.id || pIdx}
-                                className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-950"
-                              >
-                                {pIdx + 1}){" "}
-                                {p.neighborhood
-                                  ? `${p.neighborhood.replace(/\s+Mahallesi$/i, "")} `
-                                  : ""}
-                                {p.adaNo}/{p.parselNo}
-                                {p.bagimsizBolumNo
-                                  ? ` · B.Bölüm No: ${p.bagimsizBolumNo}`
-                                  : ""}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {rec.experts && (
-                          <div className="mt-0.5 text-[11px] text-slate-600">
-                            <strong>Bilirkişi Heyeti:</strong> {rec.experts}
-                          </div>
-                        )}
-                        {rec.createdBy && (
-                          <div className="mt-0.5 text-[11px] text-slate-500">
-                            <strong>Keşfi Ekleyen:</strong> {rec.createdBy}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Arrival Node */}
-                <div className="flex items-start gap-3">
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-700 text-xs text-white font-bold">
-                    🏁
-                  </div>
-                  <div className="text-xs">
-                    <div className="font-bold text-emerald-800 uppercase tracking-wide text-[10px]">
-                      SON VARIŞ / DÖNÜŞ NOKTASI
-                    </div>
-                    <div className="font-bold text-slate-900">
-                      {FATSA_COURTHOUSE.name} (Adliye Merkezine Dönüş)
-                    </div>
-                    <div className="font-mono text-[11px] text-slate-600 mt-0.5">
-                      Toplam {shareRouteData.records.length} Keşif Dosyası · Gidiş-Dönüş ~{shareRouteData.totalKm} km (~{shareRouteData.totalMin} dk)
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Formatted Plain Text Preview (Editable/Copyable) */}
-              <div>
-                <label className="block text-xs font-bold text-slate-800 mb-1">
-                  Paylaşılacak Resmi Güzergah Özeti (WhatsApp / UYAP / SMS / E-Posta):
-                </label>
-                <textarea
-                  readOnly
-                  rows={8}
-                  value={shareRouteData.shareText}
-                  className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            {/* Modal Footer: Share Action Buttons */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 shrink-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleCopyRouteShareText}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
-                >
-                  <Copy className="h-3.5 w-3.5 text-emerald-400" />
-                  <span>
-                    {copiedRouteFeedback
-                      ? "✓ Güzergah Metni Kopyalandı!"
-                      : "Güzergah Metnini Kopyala"}
-                  </span>
-                </button>
-
-                <a
-                  href={`https://wa.me/?text=${encodeURIComponent(
-                    shareRouteData.shareText
-                  )}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700"
-                >
-                  <Share2 className="h-3.5 w-3.5" />
-                  <span>WhatsApp'ta Paylaş</span>
-                </a>
-
-                <a
-                  href={shareRouteData.googleMapsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
-                >
-                  <Navigation className="h-3.5 w-3.5 text-emerald-700" />
-                  <span>Google Haritalar'da Çok Duraklı Aç</span>
-                </a>
-
-                {typeof navigator !== "undefined" && "share" in navigator && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator
-                        .share({
-                          title: `Fatsa Sulh Hukuk - ${shareRouteData.formattedDate} Keşif Güzergahı`,
-                          text: shareRouteData.shareText,
-                          url: shareRouteData.googleMapsUrl,
-                        })
-                        .catch(() => {});
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                  >
-                    <span>Mobil Paylaş</span>
-                  </button>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShareRouteDate(null)}
-                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-              >
-                Kapat
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ShareRouteModal
+        shareRouteDate={shareRouteDate}
+        shareRouteData={shareRouteData}
+        copiedRouteFeedback={copiedRouteFeedback}
+        onCopyText={handleCopyRouteShareText}
+        onClose={() => setShareRouteDate(null)}
+      />
 
       {/* Cloud Sync & 3-Step Setup Guide Modal */}
       <CloudSyncModal
@@ -7828,439 +7273,53 @@ export default function App() {
         config={cloudConfig}
         onSaveConfig={handleSaveCloudConfig}
         records={inspections}
-        onReplaceRecords={(newRecords) => {
-          // Buluttan çekilen kayıtlarda örnek verileri temizle ve kullanıcının yerel kayıtlarını koruyarak birleştir
-          const incomingClean = newRecords
-            .filter((r) => !isSampleInspectionRecord(r))
-            .map(enrichLegacyRecord);
-          setInspections((prev) => {
-            const map = new Map<string, InspectionRecord>();
-            for (const item of prev) {
-              if (!isSampleInspectionRecord(item)) {
-                map.set(item.id, item);
-              }
-            }
-            for (const inc of incomingClean) {
-              map.set(inc.id, inc);
-            }
-            return Array.from(map.values());
-          });
-        }}
+        deletedRecordIds={deletedRecordIds}
+        registeredExperts={registeredExperts}
+        deletedExpertIds={deletedExpertIds}
+        staffSicils={staffSicils}
+        onApplyMergedSync={applyMergedSyncBundle}
       />
 
       {/* ====================================================================
           KEŞİF YAPILDI — KATILAN HAKİM, KATİP VE MÜBAŞİR KAYIT MODALI
          ==================================================================== */}
-      {completingInspection && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-3 sm:p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-3.5 text-white">
-              <div className="flex items-center gap-2.5">
-                <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0" />
-                <div>
-                  <h2 className="text-sm sm:text-base font-bold">
-                    Keşif Yapıldı — Katılan Personel Bilgileri
-                  </h2>
-                  <p className="text-[11px] text-slate-300">
-                    {completingInspection.esasNo} · [{completingInspection.district}]{" "}
-                    {completingInspection.neighborhood} ({formatDateTR(completingInspection.date)}{" "}
-                    {completingInspection.time})
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setCompletingInspection(null)}
-                className="rounded-lg p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveCompletionStaff} className="p-5 space-y-4">
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950">
-                Keşfe katılan <strong>Hakim</strong>, <strong>Katip</strong> ve{" "}
-                <strong>Mübaşir</strong> bilgisini aşağıdaki hazır seçeneklerden tıklayarak seçebilir veya kutucuklara elle manuel yazabilirsiniz. Bu bilgiler aylık Excel raporuna doğrudan aktarılır.
-              </div>
-
-              {/* 1. HAKİM SEÇİMİ VE MANUEL GİRİŞ */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-slate-900">
-                    1. Keşfe Katılan Hakim *
-                  </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {COURT_JUDGE_PRESETS.map((judge) => {
-                      const isSelected = completionJudgeInput.trim() === judge;
-                      return (
-                        <button
-                          key={judge}
-                          type="button"
-                          onClick={() => setCompletionJudgeInput(judge)}
-                          className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-all ${
-                            isSelected
-                              ? "border-emerald-600 bg-emerald-600 text-white shadow-2xs"
-                              : "border-slate-300 bg-white text-slate-800 hover:border-emerald-500"
-                          }`}
-                        >
-                          {isSelected ? "✓ " : ""}
-                          {judge}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <input
-                  type="text"
-                  required
-                  value={completionJudgeInput}
-                  onChange={(e) => setCompletionJudgeInput(e.target.value)}
-                  placeholder="Hakim adını seçin veya elle yazın (Örn: Kadir SAĞLAM)..."
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
-                />
-              </div>
-
-              {/* 2. KATİP SEÇİMİ VE MANUEL GİRİŞ */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-slate-900">
-                    2. Keşfe Katılan Zabıt Katibi *
-                  </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {COURT_CLERK_PRESETS.map((clerk) => {
-                      const isSelected = completionClerkInput.trim() === clerk;
-                      return (
-                        <button
-                          key={clerk}
-                          type="button"
-                          onClick={() => setCompletionClerkInput(clerk)}
-                          className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-all ${
-                            isSelected
-                              ? "border-emerald-600 bg-emerald-600 text-white shadow-2xs"
-                              : "border-slate-300 bg-white text-slate-800 hover:border-emerald-500"
-                          }`}
-                        >
-                          {isSelected ? "✓ " : ""}
-                          {clerk}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <input
-                  type="text"
-                  required
-                  value={completionClerkInput}
-                  onChange={(e) => setCompletionClerkInput(e.target.value)}
-                  placeholder="Katip adını seçin veya elle yazın (Örn: Mehmet AKIN / Mahsuni BAŞBAYDAR)..."
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
-                />
-              </div>
-
-              {/* 3. MÜBAŞİR SEÇİMİ VE MANUEL GİRİŞ */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-slate-900">
-                    3. Keşfe Katılan Mübaşir *
-                  </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {COURT_BAILIFF_PRESETS.map((bailiff) => {
-                      const isSelected =
-                        completionBailiffInput.trim() === bailiff;
-                      return (
-                        <button
-                          key={bailiff}
-                          type="button"
-                          onClick={() => setCompletionBailiffInput(bailiff)}
-                          className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-all ${
-                            isSelected
-                              ? "border-emerald-600 bg-emerald-600 text-white shadow-2xs"
-                              : "border-slate-300 bg-white text-slate-800 hover:border-emerald-500"
-                          }`}
-                        >
-                          {isSelected ? "✓ " : ""}
-                          {bailiff}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <input
-                  type="text"
-                  required
-                  value={completionBailiffInput}
-                  onChange={(e) => setCompletionBailiffInput(e.target.value)}
-                  placeholder="Mübaşir adını seçin veya elle yazın (Örn: Ebru YILMAZ)..."
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
-                />
-              </div>
-
-              {/* Opsiyonel Keşif İcra Notu */}
-              <div>
-                <label className="block text-xs font-bold text-slate-800 mb-1">
-                  Keşif İcra Notu (İsteğe Bağlı)
-                </label>
-                <input
-                  type="text"
-                  value={completionNoteInput}
-                  onChange={(e) => setCompletionNoteInput(e.target.value)}
-                  placeholder="Örn: Keşif icra edildi, bilirkişi raporu bekleniyor..."
-                  className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
-                <button
-                  type="button"
-                  onClick={() => setCompletingInspection(null)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  Vazgeç
-                </button>
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>Keşif Yapıldı Olarak Kaydet</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <CompletionStaffModal
+        completingInspection={completingInspection}
+        judgeInput={completionJudgeInput}
+        clerkInput={completionClerkInput}
+        bailiffInput={completionBailiffInput}
+        noteInput={completionNoteInput}
+        onChangeJudge={setCompletionJudgeInput}
+        onChangeClerk={setCompletionClerkInput}
+        onChangeBailiff={setCompletionBailiffInput}
+        onChangeNote={setCompletionNoteInput}
+        onClose={() => setCompletingInspection(null)}
+        onSubmit={handleSaveCompletionStaff}
+      />
 
       {/* ====================================================================
           AYLIK YAPILAN KEŞİFLER EXCEL RAPORU MODALI
          ==================================================================== */}
-      {isExcelModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-3 sm:p-4 backdrop-blur-xs">
-          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-3.5 text-white shrink-0">
-              <div className="flex items-center gap-2.5">
-                <FileSpreadsheet className="h-5 w-5 text-emerald-400 shrink-0" />
-                <div>
-                  <h2 className="text-sm sm:text-base font-bold">
-                    Aylık Yapılan Keşifler Excel (.xls) Raporu
-                  </h2>
-                  <p className="text-[11px] text-slate-300">
-                    Dosya Numarası, Keşif Tarihi ve Keşfe Katılan Personellerin (Hakim, Katip, Mübaşir) İsim Listesi
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsExcelModalOpen(false)}
-                className="rounded-lg p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
-              {/* Ay Seçimi ve Kapsam Filtresi */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                <div className="sm:col-span-5">
-                  <label className="block text-xs font-bold text-slate-800 mb-1">
-                    1. Rapor Ayı Seçiniz (Yıl / Ay)
-                  </label>
-                  <input
-                    type="month"
-                    value={excelYearMonth}
-                    onChange={(e) => setExcelYearMonth(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-mono font-bold text-slate-900 focus:border-emerald-600 focus:outline-none"
-                  />
-                </div>
-
-                <div className="sm:col-span-7">
-                  <label className="block text-xs font-bold text-slate-800 mb-1">
-                    2. Rapor Filtresi
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setExcelOnlyCompleted(true)}
-                      className={`rounded-lg border px-3 py-2 text-xs font-bold transition-all ${
-                        excelOnlyCompleted
-                          ? "border-emerald-600 bg-emerald-600 text-white"
-                          : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"
-                      }`}
-                    >
-                      ✓ Sadece Yapılan Keşifler
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setExcelOnlyCompleted(false)}
-                      className={`rounded-lg border px-3 py-2 text-xs font-bold transition-all ${
-                        !excelOnlyCompleted
-                          ? "border-emerald-600 bg-emerald-600 text-white"
-                          : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"
-                      }`}
-                    >
-                      Aydaki Tüm Keşifler
-                    </button>
-                  </div>
-                </div>
-
-                {availableYearMonths.length > 0 && (
-                  <div className="sm:col-span-12 pt-1 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-semibold text-slate-500">
-                      Hızlı Ay Seçimi:
-                    </span>
-                    {availableYearMonths.slice(0, 8).map((ym) => {
-                      const [y, m] = ym.split("-").map(Number);
-                      const label = new Date(y, (m || 1) - 1, 1).toLocaleDateString(
-                        "tr-TR",
-                        { month: "long", year: "numeric" }
-                      );
-                      const completedInMonth = inspections.filter(
-                        (r) => r.date.startsWith(ym) && r.status === "yapildi"
-                      ).length;
-                      const totalInMonth = inspections.filter(
-                        (r) =>
-                          r.date.startsWith(ym) && r.status !== "iptal_edildi"
-                      ).length;
-                      return (
-                        <button
-                          key={ym}
-                          type="button"
-                          onClick={() => setExcelYearMonth(ym)}
-                          className={`rounded border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
-                            excelYearMonth === ym
-                              ? "border-emerald-600 bg-emerald-100 text-emerald-950 font-bold"
-                              : "border-slate-200 bg-white text-slate-700 hover:border-emerald-400"
-                          }`}
-                        >
-                          {label} ({completedInMonth}/{totalInMonth} Yapıldı)
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Tablo Önizlemesi */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-bold text-slate-900">
-                    Excel Tablosu Önizlemesi ({excelPreviewRecords.length} Dosya)
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Personel bilgisini değiştirmek için satırdaki{" "}
-                    <strong>&ldquo;Heyet Düzenle&rdquo;</strong> butonuna tıklayabilirsiniz.
-                  </div>
-                </div>
-
-                <div className="overflow-x-auto rounded-xl border border-slate-200">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="bg-slate-900 text-white">
-                        <th className="border-b border-slate-700 px-2.5 py-2 font-bold">
-                          Sıra
-                        </th>
-                        <th className="border-b border-slate-700 px-3 py-2 font-bold">
-                          Dosya Numarası
-                        </th>
-                        <th className="border-b border-slate-700 px-3 py-2 font-bold">
-                          Keşif Tarihi
-                        </th>
-                        <th className="border-b border-slate-700 px-3 py-2 font-bold">
-                          Keşfe Katılan Hakim
-                        </th>
-                        <th className="border-b border-slate-700 px-3 py-2 font-bold">
-                          Keşfe Katılan Katip
-                        </th>
-                        <th className="border-b border-slate-700 px-3 py-2 font-bold">
-                          Keşfe Katılan Mübaşir
-                        </th>
-                        <th className="border-b border-slate-700 px-3 py-2 font-bold text-right">
-                          İşlem
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 bg-white">
-                      {excelPreviewRecords.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={7}
-                            className="px-4 py-8 text-center text-xs text-slate-500"
-                          >
-                            Seçilen ayda ({excelYearMonth}){" "}
-                            {excelOnlyCompleted
-                              ? '"Yapıldı" olarak işaretlenmiş keşif dosyası bulunamadı. Keşif kartlarındaki "Yapıldı" butonuna tıklayarak katılan personelleri kaydedebilirsiniz veya "Aydaki Tüm Keşifler" filtresine geçebilirsiniz.'
-                              : "kayıtlı keşif dosyası bulunamadı."}
-                          </td>
-                        </tr>
-                      ) : (
-                        excelPreviewRecords.map((rec, idx) => (
-                          <tr key={rec.id} className="hover:bg-slate-50">
-                            <td className="px-2.5 py-2 font-mono font-bold text-slate-700">
-                              {idx + 1}
-                            </td>
-                            <td className="px-3 py-2 font-mono font-bold text-slate-900">
-                              {rec.esasNo}
-                            </td>
-                            <td className="px-3 py-2 font-mono text-slate-800">
-                              {formatDateTR(rec.date)} · {rec.time}
-                            </td>
-                            <td className="px-3 py-2 font-semibold text-emerald-800">
-                              {rec.judgeName || "-"}
-                            </td>
-                            <td className="px-3 py-2 font-semibold text-blue-900">
-                              {rec.clerkName || "-"}
-                            </td>
-                            <td className="px-3 py-2 font-semibold text-amber-900">
-                              {rec.bailiffName || "-"}
-                            </td>
-                            <td className="px-3 py-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenCompletionModal(rec)}
-                                className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap"
-                              >
-                                Heyet Düzenle
-                              </button>
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5 shrink-0">
-              <div className="text-xs text-slate-600">
-                Toplam <strong>{excelPreviewRecords.length}</strong> keşif kaydı Excel tablosuna aktarılacak.
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsExcelModalOpen(false)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  Kapat
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleRunExcelExport()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700"
-                >
-                  <FileSpreadsheet className="h-4 w-4" />
-                  <span>Excel (.xls) Olarak İndir</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <ExcelExportModal
+        isOpen={isExcelModalOpen}
+        onClose={() => setIsExcelModalOpen(false)}
+        excelYearMonth={excelYearMonth}
+        onChangeYearMonth={setExcelYearMonth}
+        excelOnlyCompleted={excelOnlyCompleted}
+        onChangeOnlyCompleted={setExcelOnlyCompleted}
+        availableYearMonths={availableYearMonths}
+        inspections={inspections}
+        excelPreviewRecords={excelPreviewRecords}
+        onEditStaff={handleOpenCompletionModal}
+        onExportExcel={() => handleRunExcelExport()}
+      />
 
       {/* ====================================================================
           VERİLMİŞ KEŞİFLERİ DÜZENLEME MODALI (TÜM DETAYLAR DEĞİŞTİRİLEBİLİR)
          ==================================================================== */}
       <EditInspectionModal
         record={editingInspection}
+        staffSicils={staffSicils}
         onClose={() => setEditingInspection(null)}
         onSave={handleSaveEditedInspection}
       />

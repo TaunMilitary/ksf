@@ -16,6 +16,32 @@ import {
 } from "../types";
 
 /**
+ * Yerel saat dilimine göre YYYY-MM-DD tarih dizesi döndürür (Türkiye UTC+3 gece yarısı kaymasını önler).
+ */
+export function getLocalTodayIso(daysOffset = 0): string {
+  const now = new Date();
+  const target = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + daysOffset
+  );
+  const y = target.getFullYear();
+  const m = String(target.getMonth() + 1).padStart(2, "0");
+  const d = String(target.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Uygulamanın Express sunucusu olmayan statik bir ortamda (GitHub Pages veya file://) çalışıp çalışmadığını belirler.
+ */
+export function isStaticOnlyHost(): boolean {
+  if (typeof window === "undefined") return true;
+  if (!window.location.protocol.startsWith("http")) return true;
+  const host = window.location.hostname.toLowerCase();
+  return host.endsWith("github.io");
+}
+
+/**
  * Haversine formülü ile iki koordinat arası kuş uçuşu mesafe (km)
  */
 export function calculateHaversineKm(
@@ -554,7 +580,7 @@ export function findSmartRouteSuggestions(
 ): SmartSuggestion[] {
   if (!targetLat || !targetLng) return [];
 
-  const todayStr = new Date().toISOString().split("T")[0];
+  const todayStr = getLocalTodayIso();
   const nearestTargetInfo = findNearestLocalNeighborhood(
     targetLat,
     targetLng,
@@ -1082,11 +1108,7 @@ async function fetchTkgmApiJson(
   }
 
   // 2. Yedek: Sunucu üzerinden çalışıyorsa /api/tkgm-... proxy rotasını kullan
-  if (
-    proxyPath &&
-    typeof window !== "undefined" &&
-    window.location.protocol.startsWith("http")
-  ) {
+  if (proxyPath && !isStaticOnlyHost()) {
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -1691,14 +1713,19 @@ export function expandBagimsizBolumTokens(rawInput: string | undefined): string[
  * Aynı parsel üzerinde birden fazla bağımsız bölüm eklendiğinde arsa yüzölçümünün (m²)
  * mükerrer toplanmasını önleyerek benzersiz (mahalle + ada + parsel) bazında toplam yüzölçümünü hesaplar.
  */
-export function computeUniqueParcelAreaSum(parcels: ParcelItem[] | undefined): number {
+export function computeUniqueParcelAreaSum(
+  parcels: ParcelItem[] | undefined,
+  fallbackNeighborhood?: string
+): number {
   if (!parcels || parcels.length === 0) return 0;
   const seenPhysicalParcels = new Set<string>();
   let sum = 0;
   for (const p of parcels) {
-    const key = `${(p.neighborhood || "").trim().toLocaleLowerCase("tr-TR")}__${(
-      p.adaNo || "0"
-    ).trim()}__${(p.parselNo || "").trim()}`;
+    const key = `${(p.neighborhood || fallbackNeighborhood || "")
+      .trim()
+      .toLocaleLowerCase("tr-TR")}__${(p.adaNo || "0").trim()}__${(
+      p.parselNo || ""
+    ).trim()}`;
     if (!seenPhysicalParcels.has(key)) {
       seenPhysicalParcels.add(key);
       sum += Number(p.yuzolcumuM2) || 0;
@@ -1872,7 +1899,7 @@ export async function detectClientDeviceInfo(): Promise<{
   }
 
   // 1. Eğer yerel bilgisayarda (server.ts) çalışıyorsa gerçek bilgisayar adı (hostname) ve oturum adını (username) kontrol et
-  if (deviceType === "pc" && window.location.protocol.startsWith("http")) {
+  if (deviceType === "pc" && !isStaticOnlyHost()) {
     try {
       const res = await fetch("/api/device-info");
       if (res.ok) {

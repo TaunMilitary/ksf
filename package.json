@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && npx esbuild src/main.tsx --bundle --format=iife --platform=browser --target=es2020 --minify --loader:.css=empty --define:process.env.NODE_ENV='\"production\"' --outfile=standalone-bundle.js && cp dist/assets/*.css standalone-bundle.css",
+    "build": "vite build --config vite.bundle.config.ts && npx esbuild src/main.tsx --bundle --format=iife --platform=browser --target=es2020 --minify --loader:.css=empty --define:process.env.NODE_ENV='\"production\"' --outfile=standalone-bundle.js && cp dist/assets/*.css standalone-bundle.css && cp standalone-bundle.js public/standalone-bundle.js && cp standalone-bundle.css public/standalone-bundle.css",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Cloud,
   Copy,
@@ -15,9 +15,56 @@ import {
   GitBranch,
   ExternalLink,
   KeyRound,
+  ShieldAlert,
+  ShieldCheck,
+  RefreshCcw,
 } from "lucide-react";
-import { CloudSyncConfig, InspectionRecord } from "../types";
+import {
+  CloudSyncBundle,
+  CloudSyncConfig,
+  InspectionRecord,
+  RegisteredExpert,
+  SyncTombstoneMap,
+} from "../types";
 import { DEFAULT_APPS_SCRIPT_URL } from "../data/fatsaData";
+import { isStaticOnlyHost } from "../services/geoService";
+import { stripMediaForCloudSync } from "../services/mediaStorageService";
+import { mergeSyncState, SyncMergeStats } from "../services/syncMergeService";
+
+export function parseCloudPayload(raw: any): Partial<CloudSyncBundle> {
+  if (!raw || typeof raw !== "object") {
+    return { records: [] };
+  }
+  if (Array.isArray(raw)) {
+    return { records: raw };
+  }
+  const records = Array.isArray(raw.records)
+    ? raw.records
+    : Array.isArray(raw.inspections)
+    ? raw.inspections
+    : [];
+  const bundle: Partial<CloudSyncBundle> = {
+    court: typeof raw.court === "string" ? raw.court : undefined,
+    schemaVersion:
+      typeof raw.schemaVersion === "number" ? raw.schemaVersion : undefined,
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
+    count: records.length,
+    records,
+  };
+  if (raw.deletedIds && typeof raw.deletedIds === "object") {
+    bundle.deletedIds = raw.deletedIds;
+  }
+  if (Array.isArray(raw.registeredExperts)) {
+    bundle.registeredExperts = raw.registeredExperts;
+  }
+  if (raw.deletedExpertIds && typeof raw.deletedExpertIds === "object") {
+    bundle.deletedExpertIds = raw.deletedExpertIds;
+  }
+  if (raw.staffSicils && typeof raw.staffSicils === "object") {
+    bundle.staffSicils = raw.staffSicils;
+  }
+  return bundle;
+}
 
 interface CloudSyncModalProps {
   isOpen: boolean;
@@ -25,7 +72,14 @@ interface CloudSyncModalProps {
   config: CloudSyncConfig;
   onSaveConfig: (newConfig: CloudSyncConfig) => void;
   records: InspectionRecord[];
-  onReplaceRecords: (newRecords: InspectionRecord[]) => void;
+  deletedRecordIds: SyncTombstoneMap;
+  registeredExperts: RegisteredExpert[];
+  deletedExpertIds: SyncTombstoneMap;
+  staffSicils: Record<string, string>;
+  onApplyMergedSync: (
+    remoteBundle: Partial<CloudSyncBundle>,
+    mode?: "merge" | "replace"
+  ) => { bundle: CloudSyncBundle; stats: SyncMergeStats };
 }
 
 /**
@@ -34,10 +88,23 @@ interface CloudSyncModalProps {
 function encodeUtf8Base64(str: string): string {
   const bytes = new TextEncoder().encode(str);
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, Array.from(chunk));
   }
   return btoa(binary);
+}
+
+/**
+ * Repo dosya yolundaki her segmenti encodeURIComponent ile güvenli hale getirir
+ */
+function encodeRepoPath(filePath: string): string {
+  return filePath
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
 }
 
 /**
@@ -198,20 +265,81 @@ function sendAuthenticatedFormPostToAppsScript(
   });
 }
 
+function buildSerializedCloudBundle(
+  bundleOrRecords: CloudSyncBundle | InspectionRecord[]
+): {
+  bundle: CloudSyncBundle;
+  strippedMediaCount: number;
+  contentStr: string;
+  payloadBytes: number;
+} {
+  const inputBundle: CloudSyncBundle = Array.isArray(bundleOrRecords)
+    ? {
+        court: "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
+        schemaVersion: 2,
+        updatedAt: new Date().toISOString(),
+        count: bundleOrRecords.length,
+        records: bundleOrRecords,
+      }
+    : {
+        ...bundleOrRecords,
+        court:
+          bundleOrRecords.court ||
+          "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
+        schemaVersion: 2,
+        updatedAt: bundleOrRecords.updatedAt || new Date().toISOString(),
+        count: bundleOrRecords.records.length,
+      };
+
+  const { records: lightweightRecords, strippedMediaCount } =
+    stripMediaForCloudSync(inputBundle.records);
+
+  const normalizedBundle: CloudSyncBundle = {
+    court: inputBundle.court,
+    schemaVersion: 2,
+    updatedAt: inputBundle.updatedAt,
+    count: lightweightRecords.length,
+    records: lightweightRecords,
+    ...(inputBundle.deletedIds && Object.keys(inputBundle.deletedIds).length > 0
+      ? { deletedIds: inputBundle.deletedIds }
+      : {}),
+    ...(Array.isArray(inputBundle.registeredExperts)
+      ? { registeredExperts: inputBundle.registeredExperts }
+      : {}),
+    ...(inputBundle.deletedExpertIds &&
+    Object.keys(inputBundle.deletedExpertIds).length > 0
+      ? { deletedExpertIds: inputBundle.deletedExpertIds }
+      : {}),
+    ...(inputBundle.staffSicils &&
+    Object.keys(inputBundle.staffSicils).length > 0
+      ? { staffSicils: inputBundle.staffSicils }
+      : {}),
+  };
+
+  const contentStr = JSON.stringify(normalizedBundle, null, 2);
+  const payloadBytes = new TextEncoder().encode(contentStr).length;
+  return {
+    bundle: normalizedBundle,
+    strippedMediaCount,
+    contentStr,
+    payloadBytes,
+  };
+}
+
 /**
  * Hem "Herkes (Anyone)" hem de "Google hesabı olan herkes (Anyone with a Google account)"
  * izinli Google Apps Script Web App ile çalışan gönderim fonksiyonu
  */
 export async function syncPushToAppsScript(
   scriptUrl: string,
-  records: InspectionRecord[]
-): Promise<void> {
+  bundleOrRecords: CloudSyncBundle | InspectionRecord[]
+): Promise<{ strippedMediaCount: number; payloadBytes: number }> {
   const cleanUrl = scriptUrl.trim();
+  const { bundle, strippedMediaCount, payloadBytes } =
+    buildSerializedCloudBundle(bundleOrRecords);
   const bodyPayload = JSON.stringify({
     action: "write",
-    updatedAt: new Date().toISOString(),
-    court: "Fatsa Sulh Hukuk Mahkemesi (Fatsa - Çamaş - Çatalpınar)",
-    records,
+    ...bundle,
   });
 
   // 1. Önce standart CORS POST dene ("Herkes / Anyone" izni açıksa anında yanıt döner)
@@ -223,17 +351,14 @@ export async function syncPushToAppsScript(
       redirect: "follow",
     });
     if (directRes.ok) {
-      return;
+      return { strippedMediaCount, payloadBytes };
     }
   } catch {
     // CORS veya "Google hesabı olan herkes" yönlendirmesi varsa devam et
   }
 
   // 2. Sunucu vekili üzerinden dene
-  if (
-    typeof window !== "undefined" &&
-    window.location.protocol.startsWith("http")
-  ) {
+  if (!isStaticOnlyHost()) {
     try {
       const res = await fetch("/api/cloud-sync", {
         method: "POST",
@@ -241,12 +366,12 @@ export async function syncPushToAppsScript(
         body: JSON.stringify({
           scriptUrl: cleanUrl,
           action: "push",
-          payload: records,
+          payload: bundle.records,
         }),
       });
       if (res.ok) {
         const data = await res.json();
-        if (!data.error) return;
+        if (!data.error) return { strippedMediaCount, payloadBytes };
       }
     } catch {
       // devam et
@@ -267,6 +392,7 @@ export async function syncPushToAppsScript(
   }
 
   await sendAuthenticatedFormPostToAppsScript(cleanUrl, bodyPayload);
+  return { strippedMediaCount, payloadBytes };
 }
 
 /**
@@ -275,7 +401,7 @@ export async function syncPushToAppsScript(
  */
 export async function syncPullFromAppsScript(
   scriptUrl: string
-): Promise<InspectionRecord[]> {
+): Promise<Partial<CloudSyncBundle>> {
   const cleanUrl = scriptUrl.trim();
   const readUrl = cleanUrl.includes("?")
     ? `${cleanUrl}&action=read`
@@ -292,12 +418,7 @@ export async function syncPullFromAppsScript(
       const text = await directRes.text();
       if (!text.trim().startsWith("<")) {
         const parsed = JSON.parse(text);
-        const list = Array.isArray(parsed?.records)
-          ? parsed.records
-          : Array.isArray(parsed)
-          ? parsed
-          : [];
-        return list;
+        return parseCloudPayload(parsed);
       }
     }
   } catch {
@@ -316,12 +437,7 @@ export async function syncPullFromAppsScript(
       const text = await credRes.text();
       if (!text.trim().startsWith("<")) {
         const parsed = JSON.parse(text);
-        const list = Array.isArray(parsed?.records)
-          ? parsed.records
-          : Array.isArray(parsed)
-          ? parsed
-          : [];
-        return list;
+        return parseCloudPayload(parsed);
       }
     }
   } catch {
@@ -331,14 +447,11 @@ export async function syncPullFromAppsScript(
   // 3. "Google hesabı olan herkes" seçiliyse JSONP (<script src="...?callback=...">) ile Google çerezlerini kullanarak çek
   const jsonpRecords = await tryJsonpPullFromAppsScript(cleanUrl);
   if (jsonpRecords && Array.isArray(jsonpRecords)) {
-    return jsonpRecords;
+    return { records: jsonpRecords };
   }
 
   // 4. Sunucu proxy'sini dene
-  if (
-    typeof window !== "undefined" &&
-    window.location.protocol.startsWith("http")
-  ) {
+  if (!isStaticOnlyHost()) {
     const res = await fetch("/api/cloud-sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -350,7 +463,7 @@ export async function syncPullFromAppsScript(
     const data = await res.json();
     if (res.status === 401 && data.code === "GOOGLE_ACCOUNT_AUTH_REQUIRED") {
       const authErr = new Error(
-        "Google Apps Script'te 'Google hesabı olan herkes' seçili olduğu için Google oturum doğrulaması gerekiyor. Aşağıdaki 'Google Oturumu ile Yeni Sekmede Aç & Kopyala' butonunu kullanabilir, güncellenmiş Code.gs kodunu yapıştırabilir veya doğrudan 'GitHub Senkronizasyonu' sekmesine geçebilirsiniz."
+        "Google Apps Script'te 'Google hesabı olan herkes' seçili olduğu için Google oturum doğrulaması gerekiyor. Aşağıdaki 'Google Oturumu ile Yeni Sekmede Aç & Kopyala' butonunu kullanabilir, güncellenmiş Code.gs kodunu yapıştırabilir veya doğrudan 'GitHub Senkronizasyon' sekmesine geçebilirsiniz."
       );
       (authErr as any).code = "GOOGLE_ACCOUNT_AUTH_REQUIRED";
       throw authErr;
@@ -358,15 +471,11 @@ export async function syncPullFromAppsScript(
     if (!res.ok || data.error) {
       throw new Error(data.error || "Bulut okuma hatası");
     }
-    return Array.isArray(data.data?.records)
-      ? data.data.records
-      : Array.isArray(data.data)
-      ? data.data
-      : [];
+    return parseCloudPayload(data.data);
   }
 
   const fallbackErr = new Error(
-    "Google Apps Script'te 'Google hesabı olan herkes' izni seçili olduğunda tarayıcı CORS engeli oluşmaktadır. Çözüm için 'GitHub Senkronizasyonu' sekmesini kullanabilir veya aşağıdaki 'Google Oturumu ile Aç' köprüsünü kullanabilirsiniz."
+    "Google Apps Script'te 'Google hesabı olan herkes' izni seçili olduğunda tarayıcı CORS engeli oluşmaktadır. Çözüm için 'GitHub Senkronizasyon' sekmesini kullanabilir veya aşağıdaki 'Google Oturumu ile Aç' köprüsünü kullanabilirsiniz."
   );
   (fallbackErr as any).code = "GOOGLE_ACCOUNT_AUTH_REQUIRED";
   throw fallbackErr;
@@ -377,8 +486,13 @@ export async function syncPullFromAppsScript(
  */
 export async function syncPushToGitHub(
   config: CloudSyncConfig,
-  records: InspectionRecord[]
-): Promise<{ gistId?: string }> {
+  bundleOrRecords: CloudSyncBundle | InspectionRecord[]
+): Promise<{
+  gistId?: string;
+  mergedBundle?: CloudSyncBundle;
+  strippedMediaCount: number;
+  payloadBytes: number;
+}> {
   const token = (config.githubToken || "").trim();
   if (!token) {
     throw new Error(
@@ -387,17 +501,10 @@ export async function syncPushToGitHub(
   }
 
   const syncType = config.githubSyncType || "gist";
-  const fileName = (config.githubFilePath || "kesif_veritabani.json").trim() || "kesif_veritabani.json";
-  const contentStr = JSON.stringify(
-    {
-      court: "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
-      updatedAt: new Date().toISOString(),
-      count: records.length,
-      records,
-    },
-    null,
-    2
-  );
+  const fileName =
+    (config.githubFilePath || "kesif_veritabani.json").trim() ||
+    "kesif_veritabani.json";
+  let serialized = buildSerializedCloudBundle(bundleOrRecords);
 
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -417,7 +524,7 @@ export async function syncPushToGitHub(
             "Fatsa Adliyesi Akıllı Keşif Planlayıcı Veritabanı (Fatsa / Çamaş / Çatalpınar)",
           files: {
             "kesif_veritabani.json": {
-              content: contentStr,
+              content: serialized.contentStr,
             },
           },
         }),
@@ -425,12 +532,17 @@ export async function syncPushToGitHub(
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(
-          errData.message || `GitHub Gist güncellenemedi (HTTP ${res.status}). Token 'gist' yetkisini ve Gist ID'yi kontrol edin.`
+          errData.message ||
+            `GitHub Gist güncellenemedi (HTTP ${res.status}). Token 'gist' yetkisini ve Gist ID'yi kontrol edin.`
         );
       }
-      return { gistId: cleanGistId };
+      return {
+        gistId: cleanGistId,
+        strippedMediaCount: serialized.strippedMediaCount,
+        payloadBytes: serialized.payloadBytes,
+      };
     } else {
-      // Gist ID boşsa otomatik yeni Gist oluştur!
+      // Gist ID boşsa otomatik yeni Secret Gist (public: false) oluştur!
       const res = await fetch("https://api.github.com/gists", {
         method: "POST",
         headers,
@@ -440,7 +552,7 @@ export async function syncPushToGitHub(
           public: false,
           files: {
             "kesif_veritabani.json": {
-              content: contentStr,
+              content: serialized.contentStr,
             },
           },
         }),
@@ -448,11 +560,16 @@ export async function syncPushToGitHub(
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(
-          errData.message || `Yeni GitHub Gist oluşturulamadı (HTTP ${res.status}). Token'da 'gist' izni açık olmalıdır.`
+          errData.message ||
+            `Yeni GitHub Secret Gist oluşturulamadı (HTTP ${res.status}). Token'da 'gist' izni açık olmalıdır.`
         );
       }
       const created = await res.json();
-      return { gistId: created.id };
+      return {
+        gistId: created.id,
+        strippedMediaCount: serialized.strippedMediaCount,
+        payloadBytes: serialized.payloadBytes,
+      };
     }
   }
 
@@ -460,51 +577,105 @@ export async function syncPushToGitHub(
   const repoSlug = extractRepoSlug(config.githubRepo);
   if (!repoSlug || !repoSlug.includes("/")) {
     throw new Error(
-      "Lütfen geçerli bir GitHub Repo adı giriniz (Örn: kullaniciadi/kesif-veritabani)."
+      "Lütfen geçerli bir GitHub Repo adı giriniz (Örn: kullaniciadi/kesif-veritabani-gizli)."
     );
   }
   const branch = (config.githubBranch || "main").trim() || "main";
-  const apiUrl = `https://api.github.com/repos/${repoSlug}/contents/${fileName}`;
+  const encodedPath = encodeRepoPath(fileName);
+  const apiUrl = `https://api.github.com/repos/${repoSlug}/contents/${encodedPath}`;
+
+  const fetchLatestSha = async (): Promise<string | undefined> => {
+    try {
+      const getRes = await fetch(
+        `${apiUrl}?ref=${encodeURIComponent(branch)}&_t=${Date.now()}`,
+        { headers, cache: "no-store" }
+      );
+      if (getRes.ok) {
+        const existingData = await getRes.json();
+        if (existingData?.sha) return existingData.sha;
+      }
+    } catch {
+      // dosya henüz yoksa yeni oluşturulur
+    }
+    return undefined;
+  };
+
+  const sendPut = async (contentStr: string, count: number, sha?: string) => {
+    const putBody: Record<string, any> = {
+      message: `Keşif veritabanı güncellendi (${count} dosya - ${new Date().toLocaleString("tr-TR")})`,
+      content: encodeUtf8Base64(contentStr),
+      branch,
+    };
+    if (sha) {
+      putBody.sha = sha;
+    }
+    return fetch(apiUrl, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify(putBody),
+    });
+  };
 
   // Önce mevcut dosyanın SHA bilgisini al (varsa)
-  let existingSha: string | undefined;
-  try {
-    const getRes = await fetch(
-      `${apiUrl}?ref=${encodeURIComponent(branch)}&_t=${Date.now()}`,
-      { headers }
-    );
-    if (getRes.ok) {
-      const existingData = await getRes.json();
-      if (existingData?.sha) {
-        existingSha = existingData.sha;
-      }
+  let existingSha = await fetchLatestSha();
+  let putRes = await sendPut(
+    serialized.contentStr,
+    serialized.bundle.count,
+    existingSha
+  );
+
+  let mergedBundle: CloudSyncBundle | undefined;
+
+  // Çoklu cihaz kaynaklı SHA çakışmasında (HTTP 409) uzak veriyi çek, birleştir ve 1 kez yeniden gönder
+  if (putRes.status === 409) {
+    try {
+      const remoteBundle = await syncPullFromGitHub(config);
+      const merged = mergeSyncState(
+        {
+          records: serialized.bundle.records,
+          deletedIds: serialized.bundle.deletedIds || {},
+          registeredExperts: serialized.bundle.registeredExperts || [],
+          deletedExpertIds: serialized.bundle.deletedExpertIds || {},
+          staffSicils: serialized.bundle.staffSicils || {},
+        },
+        remoteBundle
+      );
+      const reBuilt = buildSerializedCloudBundle({
+        court: serialized.bundle.court,
+        schemaVersion: 2,
+        updatedAt: new Date().toISOString(),
+        count: merged.records.length,
+        records: merged.records,
+        deletedIds: merged.deletedIds,
+        registeredExperts: merged.registeredExperts,
+        deletedExpertIds: merged.deletedExpertIds,
+        staffSicils: merged.staffSicils,
+      });
+      serialized = reBuilt;
+      mergedBundle = reBuilt.bundle;
+    } catch {
+      // uzak okuma başarısızsa yine güncel SHA ile 1 kez yeniden dene
     }
-  } catch {
-    // dosya henüz yoksa yeni oluşturulur
+    existingSha = await fetchLatestSha();
+    putRes = await sendPut(
+      serialized.contentStr,
+      serialized.bundle.count,
+      existingSha
+    );
   }
 
-  const putBody: Record<string, any> = {
-    message: `Keşif veritabanı güncellendi (${records.length} dosya - ${new Date().toLocaleString("tr-TR")})`,
-    content: encodeUtf8Base64(contentStr),
-    branch,
-  };
-  if (existingSha) {
-    putBody.sha = existingSha;
-  }
-
-  const putRes = await fetch(apiUrl, {
-    method: "PUT",
-    headers,
-    body: JSON.stringify(putBody),
-  });
   if (!putRes.ok) {
     const errData = await putRes.json().catch(() => ({}));
     throw new Error(
       errData.message ||
-        `GitHub Repo dosyası yazılamadı (HTTP ${putRes.status}). Repo adını (${repoSlug}), dal adını (${branch}) ve Token 'repo/contents' iznini kontrol edin.`
+        `GitHub Repo dosyası yazılamadı (HTTP ${putRes.status}). Repo adını (${repoSlug}), dal adını (${branch}) ve Token 'Contents: Read and write' iznini kontrol edin.`
     );
   }
-  return {};
+  return {
+    mergedBundle,
+    strippedMediaCount: serialized.strippedMediaCount,
+    payloadBytes: serialized.payloadBytes,
+  };
 }
 
 /**
@@ -512,7 +683,7 @@ export async function syncPushToGitHub(
  */
 export async function syncPullFromGitHub(
   config: CloudSyncConfig
-): Promise<InspectionRecord[]> {
+): Promise<Partial<CloudSyncBundle>> {
   const token = (config.githubToken || "").trim();
   const syncType = config.githubSyncType || "gist";
   const headers: Record<string, string> = {
@@ -532,12 +703,13 @@ export async function syncPullFromGitHub(
     }
     const res = await fetch(
       `https://api.github.com/gists/${cleanGistId}?_t=${Date.now()}`,
-      { headers }
+      { headers, cache: "no-store" }
     );
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new Error(
-        errData.message || `GitHub Gist okunamadı (HTTP ${res.status}). Gist ID'yi kontrol edin.`
+        errData.message ||
+          `GitHub Gist okunamadı (HTTP ${res.status}). Gist ID'yi kontrol edin.`
       );
     }
     const gistData = await res.json();
@@ -555,53 +727,93 @@ export async function syncPullFromGitHub(
 
     let rawContent = (targetFile as any).content;
     if ((targetFile as any).truncated && (targetFile as any).raw_url) {
-      const rawRes = await fetch((targetFile as any).raw_url);
+      const rawRes = await fetch((targetFile as any).raw_url, {
+        cache: "no-store",
+      });
+      if (!rawRes.ok) {
+        throw new Error(
+          `GitHub Gist büyük dosya içeriği indirilemedi (HTTP ${rawRes.status}).`
+        );
+      }
       rawContent = await rawRes.text();
     }
 
     const parsed = JSON.parse(rawContent || "{}");
-    return Array.isArray(parsed?.records)
-      ? parsed.records
-      : Array.isArray(parsed)
-      ? parsed
-      : [];
+    return parseCloudPayload(parsed);
   }
 
   // GitHub Repository (Depo) Modu
   const repoSlug = extractRepoSlug(config.githubRepo);
   if (!repoSlug || !repoSlug.includes("/")) {
     throw new Error(
-      "Lütfen geçerli bir GitHub Repo adı giriniz (Örn: kullaniciadi/kesif-veritabani)."
+      "Lütfen geçerli bir GitHub Repo adı giriniz (Örn: kullaniciadi/kesif-veritabani-gizli)."
     );
   }
-  const fileName = (config.githubFilePath || "kesif_veritabani.json").trim() || "kesif_veritabani.json";
+  const fileName =
+    (config.githubFilePath || "kesif_veritabani.json").trim() ||
+    "kesif_veritabani.json";
   const branch = (config.githubBranch || "main").trim() || "main";
-  const apiUrl = `https://api.github.com/repos/${repoSlug}/contents/${fileName}?ref=${encodeURIComponent(
+  const encodedPath = encodeRepoPath(fileName);
+  const baseApiUrl = `https://api.github.com/repos/${repoSlug}/contents/${encodedPath}?ref=${encodeURIComponent(
     branch
   )}&_t=${Date.now()}`;
 
-  const res = await fetch(apiUrl, { headers });
-  if (!res.ok) {
+  const fetchRawFromContentsApi = async (): Promise<string> => {
+    const rawHeaders: Record<string, string> = {
+      ...headers,
+      Accept: "application/vnd.github.raw+json",
+    };
+    const rawRes = await fetch(baseApiUrl, {
+      headers: rawHeaders,
+      cache: "no-store",
+    });
+    if (!rawRes.ok) {
+      const errData = await rawRes.json().catch(() => ({}));
+      throw new Error(
+        errData.message ||
+          `GitHub Repo'dan '${fileName}' ham içeriği okunamadı (HTTP ${rawRes.status}).`
+      );
+    }
+    return rawRes.text();
+  };
+
+  const res = await fetch(baseApiUrl, { headers, cache: "no-store" });
+  let jsonText = "";
+
+  if (res.status === 403) {
+    // 1 MB üstü dosyalarda GitHub Contents JSON yanıtı 403 'too_large' döndürür; raw başlığı ile 100 MB'a kadar okunur
+    jsonText = await fetchRawFromContentsApi();
+  } else if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
     throw new Error(
       errData.message ||
         `GitHub Repo'dan '${fileName}' okunamadı (HTTP ${res.status}). Önce 'Şimdi GitHub'a Gönder' ile dosyayı oluşturabilirsiniz.`
     );
+  } else {
+    const fileData = await res.json();
+    if (fileData.content && fileData.encoding !== "none") {
+      jsonText = decodeUtf8Base64(fileData.content);
+    } else {
+      try {
+        jsonText = await fetchRawFromContentsApi();
+      } catch (rawErr) {
+        if (fileData.download_url) {
+          const dlRes = await fetch(fileData.download_url, {
+            cache: "no-store",
+          });
+          if (!dlRes.ok) {
+            throw rawErr;
+          }
+          jsonText = await dlRes.text();
+        } else {
+          throw rawErr;
+        }
+      }
+    }
   }
-  const fileData = await res.json();
-  let jsonText = "";
-  if (fileData.content) {
-    jsonText = decodeUtf8Base64(fileData.content);
-  } else if (fileData.download_url) {
-    const rawRes = await fetch(fileData.download_url);
-    jsonText = await rawRes.text();
-  }
+
   const parsed = JSON.parse(jsonText || "{}");
-  return Array.isArray(parsed?.records)
-    ? parsed.records
-    : Array.isArray(parsed)
-    ? parsed
-    : [];
+  return parseCloudPayload(parsed);
 }
 
 /**
@@ -609,17 +821,39 @@ export async function syncPullFromGitHub(
  */
 export async function syncPushToActiveCloud(
   config: CloudSyncConfig,
-  records: InspectionRecord[]
-): Promise<void> {
+  bundleOrRecords: CloudSyncBundle | InspectionRecord[]
+): Promise<{
+  synced: boolean;
+  gistId?: string;
+  mergedBundle?: CloudSyncBundle;
+  strippedMediaCount?: number;
+  payloadBytes?: number;
+}> {
   if (config.mode === "github") {
     if (config.githubToken?.trim()) {
-      await syncPushToGitHub(config, records);
+      const res = await syncPushToGitHub(config, bundleOrRecords);
+      return {
+        synced: true,
+        gistId: res.gistId,
+        mergedBundle: res.mergedBundle,
+        strippedMediaCount: res.strippedMediaCount,
+        payloadBytes: res.payloadBytes,
+      };
     }
-    return;
+    return { synced: false };
   }
   if (config.appsScriptUrl?.trim()) {
-    await syncPushToAppsScript(config.appsScriptUrl.trim(), records);
+    const res = await syncPushToAppsScript(
+      config.appsScriptUrl.trim(),
+      bundleOrRecords
+    );
+    return {
+      synced: true,
+      strippedMediaCount: res.strippedMediaCount,
+      payloadBytes: res.payloadBytes,
+    };
   }
+  return { synced: false };
 }
 
 const APPS_SCRIPT_CODE = `// ============================================================================
@@ -721,7 +955,11 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   config,
   onSaveConfig,
   records,
-  onReplaceRecords,
+  deletedRecordIds,
+  registeredExperts,
+  deletedExpertIds,
+  staffSicils,
+  onApplyMergedSync,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<
     "github" | "apps_script" | "drive_api" | "guide"
@@ -743,7 +981,43 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     message: string;
   }>({ type: "idle", message: "" });
 
+  useEffect(() => {
+    if (!isOpen) return;
+    setFormState({
+      ...config,
+      appsScriptUrl: config.appsScriptUrl || DEFAULT_APPS_SCRIPT_URL,
+      githubSyncType: config.githubSyncType || "gist",
+      githubFilePath: config.githubFilePath || "kesif_veritabani.json",
+      githubBranch: config.githubBranch || "main",
+    });
+    if (config.mode === "github") {
+      setActiveSubTab("github");
+    }
+  }, [isOpen, config]);
+
   if (!isOpen) return null;
+
+  const buildCurrentBundle = (): CloudSyncBundle => ({
+    court: "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
+    schemaVersion: 2,
+    updatedAt: new Date().toISOString(),
+    count: records.length,
+    records,
+    deletedIds: deletedRecordIds,
+    registeredExperts,
+    deletedExpertIds,
+    staffSicils,
+  });
+
+  const formatMergeSummary = (stats: SyncMergeStats): string => {
+    const parts: string[] = [];
+    if (stats.added > 0) parts.push(`${stats.added} yeni eklendi`);
+    if (stats.updated > 0) parts.push(`${stats.updated} güncellendi`);
+    if (stats.deleted > 0) parts.push(`${stats.deleted} silinen işlendi`);
+    if (stats.expertsMerged > 0)
+      parts.push(`${stats.expertsMerged} bilirkişi eşitlendi`);
+    return parts.length > 0 ? parts.join(", ") : "Tüm kayıtlar güncel";
+  };
 
   const handleCopyCode = () => {
     navigator.clipboard.writeText(APPS_SCRIPT_CODE);
@@ -777,7 +1051,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     });
 
     try {
-      await syncPushToAppsScript(formState.appsScriptUrl, records);
+      const pushMeta = await syncPushToAppsScript(
+        formState.appsScriptUrl,
+        buildCurrentBundle()
+      );
 
       const nowStr = new Date().toLocaleString("tr-TR");
       const updated: CloudSyncConfig = {
@@ -790,7 +1067,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
 
       setSyncStatus({
         type: "success",
-        message: `${records.length} adet keşif kaydı Google Bulut (kesif_veritabani.json & E-Tablo) üzerine başarıyla gönderildi (${nowStr}).`,
+        message: `${records.length} keşif + ${registeredExperts.length} bilirkişi Google Bulut üzerine gönderildi (~${Math.max(
+          1,
+          Math.round(pushMeta.payloadBytes / 1024)
+        )} KB, ${nowStr}).`,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Bağlantı hatası";
@@ -816,9 +1096,13 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     });
 
     try {
-      const remoteRecords = await syncPullFromAppsScript(formState.appsScriptUrl);
+      const remoteBundle = await syncPullFromAppsScript(formState.appsScriptUrl);
+      const hasAnyData =
+        (remoteBundle.records?.length || 0) > 0 ||
+        Boolean(remoteBundle.deletedIds && Object.keys(remoteBundle.deletedIds).length > 0) ||
+        Boolean(remoteBundle.registeredExperts && remoteBundle.registeredExperts.length > 0);
 
-      if (remoteRecords.length === 0) {
+      if (!hasAnyData) {
         setSyncStatus({
           type: "error",
           message:
@@ -827,7 +1111,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
         return;
       }
 
-      onReplaceRecords(remoteRecords);
+      const { stats } = onApplyMergedSync(remoteBundle, "merge");
       const nowStr = new Date().toLocaleString("tr-TR");
       const updated: CloudSyncConfig = {
         ...formState,
@@ -840,7 +1124,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
 
       setSyncStatus({
         type: "success",
-        message: `Google Buluttan ${remoteRecords.length} adet keşif dosyası başarıyla senkronize edildi (${nowStr}).`,
+        message: `Google Buluttan birleştirildi (${formatMergeSummary(stats)} — ${nowStr}).`,
       });
     } catch (err: any) {
       if (err?.code === "GOOGLE_ACCOUNT_AUTH_REQUIRED") {
@@ -857,19 +1141,19 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   const handleImportPastedGoogleJson = () => {
     try {
       const parsed = JSON.parse(pastedGoogleJson.trim());
-      const list: InspectionRecord[] = Array.isArray(parsed?.records)
-        ? parsed.records
-        : Array.isArray(parsed)
-        ? parsed
-        : [];
-      if (list.length === 0) {
+      const remoteBundle = parseCloudPayload(parsed);
+      const hasAnyData =
+        (remoteBundle.records?.length || 0) > 0 ||
+        Boolean(remoteBundle.deletedIds && Object.keys(remoteBundle.deletedIds).length > 0) ||
+        Boolean(remoteBundle.registeredExperts && remoteBundle.registeredExperts.length > 0);
+      if (!hasAnyData) {
         setSyncStatus({
           type: "error",
           message: "Yapıştırılan metin içerisinde geçerli keşif kaydı bulunamadı.",
         });
         return;
       }
-      onReplaceRecords(list);
+      const { stats } = onApplyMergedSync(remoteBundle, "merge");
       const nowStr = new Date().toLocaleString("tr-TR");
       const updated: CloudSyncConfig = {
         ...formState,
@@ -882,7 +1166,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
       setShowGoogleAuthBridge(false);
       setSyncStatus({
         type: "success",
-        message: `Google oturumundan ${list.length} adet keşif kaydı başarıyla içe aktarıldı (${nowStr}).`,
+        message: `Google oturumundan birleştirildi (${formatMergeSummary(stats)} — ${nowStr}).`,
       });
     } catch {
       setSyncStatus({
@@ -894,7 +1178,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   };
 
   // ==========================================================================
-  // 2. GITHUB (GIST & REPO) PUSH / PULL HANDLERS
+  // 2. GITHUB (GIST & REPO) PUSH / PULL / TWO-WAY SMART SYNC HANDLERS
   // ==========================================================================
   const handlePushToGitHub = async () => {
     setSyncStatus({
@@ -903,7 +1187,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     });
 
     try {
-      const res = await syncPushToGitHub(formState, records);
+      const res = await syncPushToGitHub(formState, buildCurrentBundle());
+      if (res.mergedBundle) {
+        onApplyMergedSync(res.mergedBundle, "merge");
+      }
       const nowStr = new Date().toLocaleString("tr-TR");
       const updated: CloudSyncConfig = {
         ...formState,
@@ -913,12 +1200,20 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
       };
       setFormState(updated);
       onSaveConfig(updated);
+      const sizeKb = Math.max(1, Math.round(res.payloadBytes / 1024));
+      const mediaNote =
+        res.strippedMediaCount > 0
+          ? ` (${res.strippedMediaCount} fotoğraf/ses gövdesi yerel IndexedDB'de tutularak JSON hafifletildi)`
+          : "";
+      const conflictNote = res.mergedBundle
+        ? " · 409 çakışması otomatik birleştirildi!"
+        : "";
 
       setSyncStatus({
         type: "success",
         message: res.gistId
-          ? `${records.length} adet keşif kaydı GitHub Gist (${res.gistId}) üzerine başarıyla kaydedildi (${nowStr}). Diğer kalem personeli sadece bu Gist ID ile verileri çekebilir!`
-          : `${records.length} adet keşif kaydı GitHub Repo (${formState.githubRepo}) üzerine başarıyla kaydedildi (${nowStr}).`,
+          ? `${records.length} keşif + ${registeredExperts.length} bilirkişi GitHub Secret Gist (${res.gistId}) üzerine kaydedildi (~${sizeKb} KB${mediaNote}, ${nowStr}).`
+          : `${records.length} keşif + ${registeredExperts.length} bilirkişi GitHub Repo (${formState.githubRepo}) üzerine kaydedildi (~${sizeKb} KB${mediaNote}${conflictNote}, ${nowStr}).`,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "GitHub bağlantı hatası";
@@ -936,8 +1231,12 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     });
 
     try {
-      const remoteRecords = await syncPullFromGitHub(formState);
-      if (remoteRecords.length === 0) {
+      const remoteBundle = await syncPullFromGitHub(formState);
+      const hasAnyData =
+        (remoteBundle.records?.length || 0) > 0 ||
+        Boolean(remoteBundle.deletedIds && Object.keys(remoteBundle.deletedIds).length > 0) ||
+        Boolean(remoteBundle.registeredExperts && remoteBundle.registeredExperts.length > 0);
+      if (!hasAnyData) {
         setSyncStatus({
           type: "error",
           message:
@@ -946,7 +1245,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
         return;
       }
 
-      onReplaceRecords(remoteRecords);
+      const { stats } = onApplyMergedSync(remoteBundle, "merge");
       const nowStr = new Date().toLocaleString("tr-TR");
       const updated: CloudSyncConfig = {
         ...formState,
@@ -959,7 +1258,9 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
 
       setSyncStatus({
         type: "success",
-        message: `GitHub bulutundan ${remoteRecords.length} adet keşif dosyası başarıyla senkronize edildi (${nowStr}).`,
+        message: `GitHub'dan deterministik birleştirme tamamlandı (${formatMergeSummary(
+          stats
+        )} — ${nowStr}).`,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "GitHub okuma hatası";
@@ -970,15 +1271,83 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     }
   };
 
+  const handleSmartTwoWayGitHubSync = async () => {
+    setSyncStatus({
+      type: "loading",
+      message: "Çift yönlü akıllı eşitleme: 1/2 GitHub verileri çekilip birleştiriliyor...",
+    });
+
+    try {
+      let stats: SyncMergeStats = {
+        added: 0,
+        updated: 0,
+        deleted: 0,
+        expertsMerged: 0,
+      };
+      let bundleToPush = buildCurrentBundle();
+
+      try {
+        const remoteBundle = await syncPullFromGitHub(formState);
+        const mergedResult = onApplyMergedSync(remoteBundle, "merge");
+        bundleToPush = mergedResult.bundle;
+        stats = mergedResult.stats;
+      } catch (pullErr: any) {
+        const msg = String(pullErr?.message || "");
+        const isMissing =
+          msg.includes("404") ||
+          msg.includes("Not Found") ||
+          msg.includes("Gist ID");
+        if (!isMissing) {
+          throw pullErr;
+        }
+      }
+
+      setSyncStatus({
+        type: "loading",
+        message:
+          "Çift yönlü akıllı eşitleme: 2/2 Birleştirilmiş paket GitHub'a gönderiliyor...",
+      });
+
+      const pushRes = await syncPushToGitHub(formState, bundleToPush);
+      if (pushRes.mergedBundle) {
+        onApplyMergedSync(pushRes.mergedBundle, "merge");
+      }
+
+      const nowStr = new Date().toLocaleString("tr-TR");
+      const updated: CloudSyncConfig = {
+        ...formState,
+        mode: "github",
+        githubGistId: pushRes.gistId || extractGistId(formState.githubGistId),
+        lastSyncAt: nowStr,
+      };
+      setFormState(updated);
+      onSaveConfig(updated);
+
+      const sizeKb = Math.max(1, Math.round(pushRes.payloadBytes / 1024));
+      setSyncStatus({
+        type: "success",
+        message: `✓ Çift yönlü eşitleme tamamlandı: ${bundleToPush.count} keşif, ${
+          bundleToPush.registeredExperts?.length ?? registeredExperts.length
+        } bilirkişi (${formatMergeSummary(stats)}) · Paket: ~${sizeKb} KB (${nowStr}).`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Eşitleme hatası";
+      setSyncStatus({
+        type: "error",
+        message: `Akıllı eşitleme başarısız: ${msg}`,
+      });
+    }
+  };
+
   // ==========================================================================
   // 3. LOCAL JSON DOWNLOAD / UPLOAD
   // ==========================================================================
   const handleDownloadJsonFile = () => {
+    const { bundle } = buildSerializedCloudBundle(buildCurrentBundle());
     const payload = {
-      court: "Fatsa Adliyesi - Sulh Hukuk Mahkemesi (Fatsa / Çamaş / Çatalpınar)",
+      ...bundle,
       exportedAt: new Date().toISOString(),
       fileName: "kesif_veritabani.json",
-      records,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json",
@@ -991,7 +1360,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     URL.revokeObjectURL(url);
     setSyncStatus({
       type: "success",
-      message: "kesif_veritabani.json dosyası bilgisayarınıza indirildi.",
+      message:
+        "kesif_veritabani.json (keşifler + bilirkişiler + siciller + silinen kayıt tombstoneları) indirildi.",
     });
   };
 
@@ -1003,20 +1373,28 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     reader.onload = (event) => {
       try {
         const parsed = JSON.parse(String(event.target?.result || "{}"));
-        const importedRecords: InspectionRecord[] = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray(parsed.records)
-          ? parsed.records
-          : [];
+        const remoteBundle = parseCloudPayload(parsed);
+        const hasAnyData =
+          (remoteBundle.records?.length || 0) > 0 ||
+          Boolean(
+            remoteBundle.registeredExperts &&
+              remoteBundle.registeredExperts.length > 0
+          ) ||
+          Boolean(
+            remoteBundle.deletedIds &&
+              Object.keys(remoteBundle.deletedIds).length > 0
+          );
 
-        if (importedRecords.length === 0) {
-          throw new Error("Dosya içinde geçerli keşif listesi bulunamadı.");
+        if (!hasAnyData) {
+          throw new Error("Dosya içinde geçerli keşif veya bilirkişi listesi bulunamadı.");
         }
 
-        onReplaceRecords(importedRecords);
+        const { stats } = onApplyMergedSync(remoteBundle, "merge");
         setSyncStatus({
           type: "success",
-          message: `kesif_veritabani.json dosyasından ${importedRecords.length} adet keşif başarıyla yüklendi.`,
+          message: `kesif_veritabani.json başarıyla birleştirildi (${formatMergeSummary(
+            stats
+          )}).`,
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : "Geçersiz JSON formatı";
@@ -1027,6 +1405,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
       }
     };
     reader.readAsText(file);
+    e.target.value = "";
   };
 
   return (
@@ -1055,56 +1434,56 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
         </div>
 
         {/* Sub-navigation Tabs */}
-        <div className="flex overflow-x-auto border-b border-slate-200 bg-slate-50 px-4 sm:px-6 pt-2">
+        <div className="flex shrink-0 items-center border-b border-slate-200 bg-slate-50 px-3 sm:px-5 pt-2 overflow-x-auto overflow-y-hidden">
           <button
             onClick={() => {
               setActiveSubTab("github");
               setFormState((s) => ({ ...s, mode: "github" }));
             }}
-            className={`flex items-center gap-2 border-b-2 px-3 sm:px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1.5 border-b-2 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === "github"
                 ? "border-emerald-600 text-emerald-700"
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            <GitBranch className="h-4 w-4" />
-            GitHub Senkronizasyonu (Sorunsuz & Hızlı)
+            <GitBranch className="h-3.5 w-3.5" />
+            GitHub Senkronizasyon
           </button>
           <button
             onClick={() => {
               setActiveSubTab("apps_script");
               setFormState((s) => ({ ...s, mode: "apps_script" }));
             }}
-            className={`flex items-center gap-2 border-b-2 px-3 sm:px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1.5 border-b-2 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === "apps_script"
                 ? "border-emerald-600 text-emerald-700"
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Server className="h-4 w-4" />
-            Google E-Tablolar / Apps Script
+            <Server className="h-3.5 w-3.5" />
+            Google Apps Script
           </button>
           <button
             onClick={() => setActiveSubTab("drive_api")}
-            className={`flex items-center gap-2 border-b-2 px-3 sm:px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1.5 border-b-2 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === "drive_api"
                 ? "border-emerald-600 text-emerald-700"
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            <HardDrive className="h-4 w-4" />
-            JSON Dosya İndir / Yükle
+            <HardDrive className="h-3.5 w-3.5" />
+            JSON İndir / Yükle
           </button>
           <button
             onClick={() => setActiveSubTab("guide")}
-            className={`flex items-center gap-2 border-b-2 px-3 sm:px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1.5 border-b-2 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === "guide"
                 ? "border-emerald-600 text-emerald-700"
                 : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            <BookOpen className="h-4 w-4" />
-            Kurulum & İzin Çözüm Rehberi
+            <BookOpen className="h-3.5 w-3.5" />
+            Kurulum Rehberi
           </button>
         </div>
 
@@ -1134,10 +1513,23 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
           {/* TAB 1: GITHUB SENKRONİZASYONU (GIST VEYA REPOSITORY) */}
           {activeSubTab === "github" && (
             <div className="space-y-4">
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950 leading-relaxed">
-                <strong>GitHub Üzerinden Kesintisiz Bulut Senkronizasyonu:</strong>{" "}
-                Google E-Tablolar izin kısıtlamalarına (<em>"Google hesabı olan herkes"</em> CORS engeline) hiç takılmadan, doğrudan GitHub Gist veya GitHub Deponuz (Repository) üzerinden tüm bilgisayar ve telefonlar arasında anlık senkronizasyon sağlar.
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950 leading-relaxed flex items-start gap-2.5">
+                <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
+                <div>
+                  <strong>KVKK &amp; Gizli Depo Önerisi:</strong> Uygulama kodunu ücretsiz GitHub Pages (public <code className="font-mono">ksf</code> repo) üzerinde tutarken, keşif veritabanınızı yalnızca <strong>Secret Gist</strong> (<code className="font-mono">public: false</code>) veya ayrı bir <strong>Private Repo</strong> (<code className="font-mono">kullanici/kesif-veritabani-gizli</code>) üzerinde eşitleyin. Fotoğraf ve ses kayıtları yerel <strong>IndexedDB</strong>&rsquo;de tutulur, GitHub JSON paketi 1 MB altında hafif kalır.
+                </div>
               </div>
+
+              {formState.githubSyncType === "repo" &&
+                /\/ksf$/i.test(extractRepoSlug(formState.githubRepo)) && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex items-start gap-2">
+                    <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>Uyarı: Herkese Açık (Public) Repo Seçili!</strong>{" "}
+                      <code className="font-mono">{extractRepoSlug(formState.githubRepo)}</code> deposu GitHub Pages için herkese açıktır. Gerçek dava ve taraf verilerinizi ayrı bir <strong>Private Repo</strong> veya <strong>Secret Gist</strong> modunda eşitlemeniz önerilir.
+                    </div>
+                  </div>
+                )}
 
               {/* GitHub Mod Seçimi: Gist vs Repo */}
               <div className="grid grid-cols-2 gap-2.5">
@@ -1153,10 +1545,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   }`}
                 >
                   <div className="text-xs font-bold text-slate-900">
-                    ⚡ GitHub Gist Modu (En Pratik)
+                    ⚡ GitHub Secret Gist (Önerilen)
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    Repo açmaya gerek kalmadan tek tıkla otomatik bulut dosyası oluşturur
+                    Repo açmaya gerek kalmadan gizli (public: false) bulut dosyası oluşturur
                   </div>
                 </button>
 
@@ -1172,30 +1564,41 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   }`}
                 >
                   <div className="text-xs font-bold text-slate-900">
-                    📁 GitHub Repository (Depo) Modu
+                    🔒 Private GitHub Repo Modu
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    Proje deponuzun içindeki kesif_veritabani.json dosyasını günceller
+                    Ayrı özel deponuzdaki kesif_veritabani.json dosyasını günceller
                   </div>
                 </button>
               </div>
 
               {/* GitHub Personal Access Token */}
               <div>
-                <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1">
                   <label className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                     <KeyRound className="h-3.5 w-3.5 text-emerald-600" />
-                    <span>GitHub Personal Access Token (Yazma/Gönderme İçin)</span>
+                    <span>GitHub Personal Access Token (Fine-Grained PAT önerilir)</span>
                   </label>
-                  <a
-                    href="https://github.com/settings/tokens/new?description=Fatsa_Adliyesi_Kesif_Planlayici&scopes=gist,repo"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline"
-                  >
-                    <span>Tek Tıkla GitHub Token Oluştur</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <a
+                      href="https://github.com/settings/personal-access-tokens/new"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline"
+                    >
+                      <span>Fine-Grained PAT</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                    <a
+                      href="https://github.com/settings/tokens/new?description=Fatsa_Adliyesi_Kesif_Gist&scopes=gist"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:underline"
+                    >
+                      <span>Classic (Sadece gist)</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
                 </div>
                 <input
                   type="password"
@@ -1207,18 +1610,18 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                       mode: "github",
                     })
                   }
-                  placeholder="ghp_xxxxxxxxxxxxxxxxxxxx veya github_pat_..."
+                  placeholder="github_pat_... veya ghp_..."
                   className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
-                  Yukarıdaki bağlantıya tıklayıp GitHub'da <strong>Generate token</strong> butonuna basarak aldığınız kodu buraya yapıştırın.
+                  <strong>Repo modu:</strong> Fine-Grained PAT oluşturup <em>Only select repositories</em> (özel veri deponuz) ve <strong>Contents: Read and write</strong> izni verin. <strong>Gist modu:</strong> Classic token&rsquo;da yalnızca <strong>gist</strong> kutucuğu yeterlidir.
                 </p>
               </div>
 
               {(formState.githubSyncType || "gist") === "gist" ? (
                 <div>
                   <label className="block text-xs font-semibold text-slate-800 mb-1">
-                    GitHub Gist ID veya URL (Boş Bırakırsanız İlk Gönderimde Otomatik Oluşturulur)
+                    GitHub Gist ID veya URL (Boş Bırakırsanız İlk Gönderimde Otomatik Secret Gist Oluşturulur)
                   </label>
                   <input
                     type="text"
@@ -1230,18 +1633,15 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                         mode: "github",
                       })
                     }
-                    placeholder="Örn: a1b2c3d4e5f6... (Boş bırakıp 'Şimdi GitHub'a Gönder'e basabilirsiniz)"
+                    placeholder="Örn: a1b2c3d4e5f6... (Boş bırakıp 'Akıllı Eşitle' veya 'Gönder'e basabilirsiniz)"
                     className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
                   />
-                  <p className="mt-1 text-[11px] text-slate-500">
-                    İlk kez kullanıyorsanız bu alanı boş bırakıp <strong>Şimdi GitHub'a Gönder</strong>'e tıklayın; sistem Gist ID'nizi otomatik oluşturup kaydedecektir.
-                  </p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-semibold text-slate-800 mb-1">
-                      GitHub Repo Adı (kullanici/depo) *
+                      GitHub Private Repo Adı (kullanici/depo) *
                     </label>
                     <input
                       type="text"
@@ -1253,7 +1653,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                           mode: "github",
                         })
                       }
-                      placeholder="Örn: sebebiyat/fatsa-kesif"
+                      placeholder="Örn: kullanici/kesif-veritabani-gizli"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
@@ -1281,10 +1681,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
               <div className="flex items-center justify-between rounded-lg border border-slate-200 p-3.5 gap-3">
                 <div>
                   <div className="text-xs font-semibold text-slate-900">
-                    Yeni Keşif Eklendiğinde Otomatik GitHub'a Gönder
+                    Değişikliklerde Otomatik GitHub Senkronizasyonu
                   </div>
                   <div className="text-xs text-slate-500">
-                    Aktif edildiğinde her yeni dosya kaydı veya durum değişikliğinde GitHub veritabanı otomatik güncellenir
+                    Keşif, bilirkişi listesi ve personel sicil güncellemeleri otomatik eşitlenir (409 çakışmasında birleştirerek yeniden dener)
                   </div>
                 </div>
                 <input
@@ -1301,23 +1701,35 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-2.5">
                 <button
                   type="button"
-                  onClick={handlePushToGitHub}
-                  className="flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap"
+                  onClick={handleSmartTwoWayGitHubSync}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#246B73] px-4 py-2.5 text-xs font-bold text-white transition-colors hover:opacity-95"
                 >
-                  <Upload className="h-4 w-4" />
-                  Şimdi GitHub'a Gönder ({records.length} Keşif)
+                  <RefreshCcw className="h-4 w-4" />
+                  <span>
+                    Çift Yönlü Akıllı Eşitle (Çek + Birleştir + Gönder) — {records.length} Keşif, {registeredExperts.length} Bilirkişi
+                  </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={handlePullFromGitHub}
-                  className="flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
-                >
-                  <Download className="h-4 w-4" />
-                  GitHub'dan Güncel Verileri Çek
-                </button>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={handlePushToGitHub}
+                    className="flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap"
+                  >
+                    <Upload className="h-4 w-4" />
+                    Sadece GitHub&rsquo;a Gönder ({records.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePullFromGitHub}
+                    className="flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Download className="h-4 w-4" />
+                    Çek &amp; Birleştir
+                  </button>
+                </div>
               </div>
 
               {formState.lastSyncAt && (
@@ -1334,22 +1746,22 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
               {/* Information box explaining why "Herkes" was missing in Sheets/Apps Script */}
               <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-amber-950 space-y-1.5 leading-relaxed">
                 <div className="font-bold">
-                  💡 Neden "Herkes (Anyone)" Seçeneği Görünmedi ve Nasıl Çözülür?
+                  💡 Neden &ldquo;Herkes (Anyone)&rdquo; Seçeneği Görünmedi ve Nasıl Çözülür?
                 </div>
                 <p>
-                  Google Apps Script'te <strong>Dağıt &rarr; Yeni Dağıtım</strong> ekranında üstteki{" "}
-                  <em>"Şunun olarak yürüt (Execute as)"</em> kısmı{" "}
-                  <strong>"Web uygulamasına erişen kullanıcı"</strong> olarak seçilirse, Google{" "}
-                  <em>"Herkes"</em> seçeneğini gizler ve sadece{" "}
-                  <strong>"Google hesabı olan herkes"</strong> seçeneğini gösterir.
+                  Google Apps Script&rsquo;te <strong>Dağıt &rarr; Yeni Dağıtım</strong> ekranında üstteki{" "}
+                  <em>&ldquo;Şunun olarak yürüt (Execute as)&rdquo;</em> kısmı{" "}
+                  <strong>&ldquo;Web uygulamasına erişen kullanıcı&rdquo;</strong> olarak seçilirse, Google{" "}
+                  <em>&ldquo;Herkes&rdquo;</em> seçeneğini gizler ve sadece{" "}
+                  <strong>&ldquo;Google hesabı olan herkes&rdquo;</strong> seçeneğini gösterir.
                 </p>
                 <p>
-                  • <strong>Çözüm 1:</strong> Üstteki <em>"Şunun olarak yürüt"</em> kısmını{" "}
-                  <strong>"Ben (sebebiyat@gmail.com)"</strong> olarak seçtiğinizde altta{" "}
-                  <strong>"Herkes (Anyone)"</strong> seçeneği açılır.<br />
-                  • <strong>Çözüm 2 ("Google hesabı olan herkes" kalsın isterseniz):</strong>{" "}
-                  Sistemimiz artık tarayıcı çerezi + JSONP ve aşağıdaki{" "}
-                  <strong>Google Oturumlu Köprü</strong> ile <em>"Google hesabı olan herkes"</em> ayarında da çalışmaktadır.
+                  • <strong>Çözüm 1:</strong> Üstteki <em>&ldquo;Şunun olarak yürüt&rdquo;</em> kısmını{" "}
+                  <strong>&ldquo;Ben (Google hesabınız)&rdquo;</strong> olarak seçtiğinizde altta{" "}
+                  <strong>&ldquo;Herkes (Anyone)&rdquo;</strong> seçeneği açılır.<br />
+                  • <strong>Çözüm 2 (&ldquo;Google hesabı olan herkes&rdquo; kalsın isterseniz):</strong>{" "}
+                  Sistemimiz tarayıcı çerezi + JSONP ve aşağıdaki{" "}
+                  <strong>Google Oturumlu Köprü</strong> ile de çalışmaktadır.
                 </p>
               </div>
 
@@ -1369,7 +1781,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                       }
                       className="text-[11px] font-semibold text-emerald-700 hover:underline"
                     >
-                      Varsayılan URL'yi Geri Yükle
+                      Varsayılan URL&rsquo;yi Geri Yükle
                     </button>
                   )}
                 </div>
@@ -1426,7 +1838,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   className="flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
                 >
                   <Download className="h-4 w-4" />
-                  Buluttan Güncel Verileri Çek
+                  Buluttan Çek &amp; Birleştir
                 </button>
               </div>
 
@@ -1434,7 +1846,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-bold text-slate-900">
-                    🔐 "Google Hesabı Olan Herkes" Oturum Köprüsü
+                    🔐 &ldquo;Google Hesabı Olan Herkes&rdquo; Oturum Köprüsü
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <a
@@ -1494,7 +1906,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   Doğrudan <code className="font-mono">kesif_veritabani.json</code> Dosya İndirme / Yükleme
                 </h3>
                 <p className="text-xs text-slate-600">
-                  Verilerinizi tek tıkla JSON veritabanı dosyası olarak indirebilir, Google Drive klasörünüze, GitHub deponuza veya UYAP ortak ağ klasörüne koyarak başka bir bilgisayarda içe aktarabilirsiniz.
+                  Verilerinizi (keşifler + bilirkişi rehberi + personel sicilleri + silinen kayıt tombstoneları) tek tıkla indirip başka bir bilgisayarda birleştirerek içe aktarabilirsiniz.
                 </p>
                 <div className="flex flex-wrap items-center gap-3">
                   <button
@@ -1525,25 +1937,23 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
               <div className="space-y-3 text-xs text-slate-700">
                 <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5">
                   <div className="font-bold text-emerald-950">
-                    Yöntem A (Önerilen): GitHub Gist ile 30 Saniyede Kurulum
+                    Yöntem A (Önerilen): GitHub Secret Gist veya Private Repo
                   </div>
                   <p className="mt-1 text-emerald-900">
-                    1. <strong>GitHub Senkronizasyonu</strong> sekmesindeki{" "}
-                    <em>"Tek Tıkla GitHub Token Oluştur"</em> bağlantısına tıklayın ve oluşan{" "}
-                    <code className="font-mono">ghp_...</code> kodunu yapıştırın.<br />
-                    2. <strong>Şimdi GitHub'a Gönder</strong> butonuna basın. Sistem otomatik olarak Gist ID oluşturacaktır. Diğer bilgisayarlarda sadece bu Gist ID ile tüm verileri çekebilirsiniz!
+                    1. <strong>GitHub Senkronizasyon</strong> sekmesinde <em>Fine-Grained PAT</em> (Private Repo için Contents: Read/Write) veya sadece <strong>gist</strong> yetkili Classic token girin.<br />
+                    2. <strong>Çift Yönlü Akıllı Eşitle</strong> butonuna tıklayın; iki cihaz arasındaki keşifler, bilirkişi listesi, siciller ve silinen kayıtlar tarih damgasına göre çakışmasız birleştirilir.
                   </p>
                 </div>
 
                 <div className="rounded-lg border border-slate-200 bg-white p-3.5">
                   <div className="font-semibold text-slate-900">
-                    Yöntem B: Google Apps Script'te "Herkes" Seçeneğini Açma veya JSONP Kullanma
+                    Yöntem B: Google Apps Script&rsquo;te &ldquo;Herkes&rdquo; Seçeneğini Açma veya JSONP Kullanma
                   </div>
                   <p className="mt-1 text-slate-600">
                     Google E-Tablolar &rarr; <strong>Uzantılar &rarr; Apps Script</strong> ekranında aşağıdaki güncellenmiş kodu yapıştırıp kaydedin. Sağ üstten{" "}
                     <strong>Dağıt &rarr; Yeni Dağıtım</strong> derken:
-                    <br />• <strong>Şunun olarak yürüt:</strong> <em>Ben (sebebiyat@gmail.com)</em> seçin (Bunu seçtiğinizde altta <em>Herkes / Anyone</em> seçeneği görünür!).
-                    <br />• Eğer <em>"Google hesabı olan herkes"</em> seçili bırakırsanız da aşağıdaki yeni kod JSONP desteği sayesinde doğrudan çalışır.
+                    <br />• <strong>Şunun olarak yürüt:</strong> <em>Ben (Google hesabınız)</em> seçin (Bunu seçtiğinizde altta <em>Herkes / Anyone</em> seçeneği görünür!).
+                    <br />• Eğer <em>&ldquo;Google hesabı olan herkes&rdquo;</em> seçili bırakırsanız da aşağıdaki yeni kod JSONP desteği sayesinde doğrudan çalışır.
                   </p>
                 </div>
               </div>

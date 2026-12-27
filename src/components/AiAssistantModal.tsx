@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useRef, useState } from "react";
 import {
   Sparkles,
   Search,
@@ -15,6 +15,7 @@ import {
   BarChart3,
 } from "lucide-react";
 import { InspectionRecord, RegisteredExpert } from "../types";
+import { getLocalTodayIso, isStaticOnlyHost } from "../services/geoService";
 
 function formatDateTR(isoDate: string): string {
   if (!isoDate) return "";
@@ -106,7 +107,7 @@ function computeInspectionDurationBreakdown(records: InspectionRecord[]) {
   }
 
   const sortedByTime = [...records].sort((a, b) =>
-    a.time.localeCompare(b.time)
+    (a.time || "").localeCompare(b.time || "")
   );
   const startTime = sortedByTime[0]?.time || "13:00";
 
@@ -188,40 +189,33 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [queryInput, setQueryInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [history, setHistory] = useState<AssistantAnswer[]>([]);
+  const ansSeqRef = useRef<number>(0);
 
-  const todayIso = useMemo(() => {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, "0");
-    const d = String(now.getDate()).padStart(2, "0");
-    return `${y}-${m}-${d}`;
-  }, []);
+  const nextAnsId = () => `ans-${Date.now()}-${++ansSeqRef.current}`;
 
   if (!isOpen) return null;
 
-  const evaluateNaturalQuery = (rawQuery: string): AssistantAnswer => {
+  const evaluateNaturalQuery = (
+    rawQuery: string,
+    todayIso: string
+  ): AssistantAnswer => {
     const q = rawQuery.trim().toLocaleLowerCase("tr-TR");
     const activeInspections = inspections.filter(
       (r) => r.status !== "iptal_edildi"
     );
 
-    // Helper: Find target date mentioned in query ("bugün", "yarın", specific date, or next scheduled inspection day)
-    const tomorrowDate = new Date();
-    tomorrowDate.setDate(tomorrowDate.getDate() + 1);
-    const tomorrowIso = `${tomorrowDate.getFullYear()}-${String(
-      tomorrowDate.getMonth() + 1
-    ).padStart(2, "0")}-${String(tomorrowDate.getDate()).padStart(2, "0")}`;
+    const tomorrowIso = getLocalTodayIso(1);
 
     const upcomingSortedDates = Array.from(
       new Set(
         activeInspections
-          .filter((r) => r.date >= todayIso)
+          .filter((r) => r.date && r.date >= todayIso)
           .map((r) => r.date)
       )
     ).sort();
 
     const allSortedDates = Array.from(
-      new Set(activeInspections.map((r) => r.date))
+      new Set(activeInspections.map((r) => r.date).filter(Boolean))
     ).sort();
 
     const nextScheduledDate =
@@ -263,7 +257,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         if (todayList.length > 0) {
           const calc = computeInspectionDurationBreakdown(todayList);
           return {
-            id: `ans-${Date.now()}`,
+            id: nextAnsId(),
             query: rawQuery,
             summaryTitle: `Bugünkü Keşif Süresi Analizi (${formatDateTR(todayIso)})`,
             explanation: `Bugün (${formatDateTR(todayIso)}) programda yer alan ${calc.fileCount} keşif dosyası (${calc.parcelCount} parsel/bağımsız bölüm) için Fatsa Adliyesi çıkış ve dönüşlü toplam tahmini süre **${calc.formattedTotalDuration}** (${calc.totalMinutes} dk) olarak hesaplanmıştır. Bunun **~${calc.roadMinutes} dakikası** (${calc.roundTripKm} km gidiş-dönüş + duraklar arası geçiş) karayolu ulaşımı, **~${calc.fieldMinutes} dakikası** ise sahada mahkeme heyeti ve bilirkişi inceleme süresidir. İlk keşif saati ${calc.startTime} baz alındığında Adliyeye tahmini dönüş saati **~${calc.estimatedReturnTime}** civarıdır.`,
@@ -286,7 +280,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           );
           const nextCalc = computeInspectionDurationBreakdown(nextDayList);
           return {
-            id: `ans-${Date.now()}`,
+            id: nextAnsId(),
             query: rawQuery,
             summaryTitle: `Bugün (${formatDateTR(todayIso)}) Keşif Yok · En Yakın Keşif Günü Süre Analizi (${formatDateTR(nextScheduledDate)})`,
             explanation: `Bugün (${formatDateTR(todayIso)}) için takvimde kayıtlı keşif bulunmamaktadır (0 dk). Ancak sıradaki en yakın keşif günü olan **${formatLongDateTR(nextScheduledDate)}** tarihindeki **${nextCalc.fileCount} dosya (${nextCalc.parcelCount} parsel)** için toplam tahmini süre **${nextCalc.formattedTotalDuration}** olarak hesaplanmıştır (~${nextCalc.roadMinutes} dk karayolu ulaşımı / ${nextCalc.roundTripKm} km + ~${nextCalc.fieldMinutes} dk saha incelemesi; tahmini Adliyeye dönüş: **${nextCalc.estimatedReturnTime}**).`,
@@ -321,7 +315,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         if (tomorrowList.length > 0) {
           const calc = computeInspectionDurationBreakdown(tomorrowList);
           return {
-            id: `ans-${Date.now()}`,
+            id: nextAnsId(),
             query: rawQuery,
             summaryTitle: `Yarınki Keşif Süresi Analizi (${formatDateTR(tomorrowIso)})`,
             explanation: `Yarın (${formatDateTR(tomorrowIso)}) yapılacak ${calc.fileCount} keşif dosyası (${calc.parcelCount} parsel) toplam **${calc.formattedTotalDuration}** sürecektir (~${calc.roadMinutes} dk yol / ${calc.roundTripKm} km + ~${calc.fieldMinutes} dk saha incelemesi). Tahmini Adliyeye dönüş saati **~${calc.estimatedReturnTime}** olarak hesaplanmıştır.`,
@@ -330,6 +324,22 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               { label: "Toplam Süre", value: calc.formattedTotalDuration },
               { label: "Gidiş-Dönüş Yol", value: `${calc.roundTripKm} km (~${calc.roadMinutes} dk)` },
               { label: "Tahmini Dönüş", value: `~${calc.estimatedReturnTime}` },
+            ],
+            timestamp: new Date().toLocaleTimeString("tr-TR", {
+              hour: "2-digit",
+              minute: "2-digit",
+            }),
+          };
+        } else {
+          return {
+            id: nextAnsId(),
+            query: rawQuery,
+            summaryTitle: `Yarın (${formatDateTR(tomorrowIso)}) Keşif Yok`,
+            explanation: `Yarın (${formatDateTR(tomorrowIso)}) için takvimde kayıtlı aktif keşif bulunmamaktadır (0 dk).`,
+            matchedRecords: [],
+            statsBadges: [
+              { label: "Tarih", value: formatDateTR(tomorrowIso) },
+              { label: "Yarın", value: "0 Dosya (0 dk)" },
             ],
             timestamp: new Date().toLocaleTimeString("tr-TR", {
               hour: "2-digit",
@@ -345,7 +355,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         );
         const calc = computeInspectionDurationBreakdown(distList);
         return {
-          id: `ans-${Date.now()}`,
+          id: nextAnsId(),
           query: rawQuery,
           summaryTitle: `${mentionedDistrict} İlçesi Keşifleri Süre & Mesafe Analizi`,
           explanation: `${mentionedDistrict} ilçesindeki ${calc.fileCount} keşif dosyasının (${calc.parcelCount} parsel) tamamı için toplam saha inceleme süresi **~${calc.fieldMinutes} dakika**, Adliye gidiş-dönüş ve duraklar arası yol süresi **~${calc.roadMinutes} dakika** olup toplam mesai süresi **${calc.formattedTotalDuration}** olarak hesaplanmıştır.`,
@@ -378,7 +388,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       const totalAllHours = ((totalAllFieldMin + totalAllRoadMin) / 60).toFixed(1);
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Keşif Süresi & Saha Mesai Analizi (${formatDateTR(nextScheduledDate)})`,
         explanation: `En yakın keşif programı olan **${formatLongDateTR(nextScheduledDate)}** günündeki **${nextCalc.fileCount} dosya (${nextCalc.parcelCount} parsel)** için Adliye çıkış-dönüş dahil toplam süre **${nextCalc.formattedTotalDuration}** (~${nextCalc.roadMinutes} dk yol / ${nextCalc.roundTripKm} km + ~${nextCalc.fieldMinutes} dk saha incelemesi; tahmini dönüş: **${nextCalc.estimatedReturnTime}**). Sistemdeki tüm ${activeInspections.length} aktif dosyanın toplam tahmini saha+yol mesaisi ise **~${totalAllHours} saat**tir.`,
@@ -423,7 +433,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       const closest = sortedByDist[sortedByDist.length - 1];
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Keşif Mesafe & Kilometre Analizi`,
         explanation: `Sistemdeki ${activeInspections.length} aktif keşif dosyasının Fatsa Adliyesi'ne tek yön toplam uzaklığı **${totalOneWayKm.toFixed(1)} km**, gidiş-dönüş toplamı ise **~${totalRoundTripKm} km**'dir.${
@@ -456,19 +466,19 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
     // 3. Bugünkü keşifler (Today's inspections general)
     if (q.includes("bugün")) {
-      const list = inspections.filter((r) => r.date === todayIso);
+      const list = activeInspections.filter((r) => r.date === todayIso);
       const calc = computeInspectionDurationBreakdown(list);
       const nextDayList = activeInspections.filter(
         (r) => r.date === nextScheduledDate
       );
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Bugünkü Keşif Programı (${formatDateTR(todayIso)})`,
         explanation:
           list.length > 0
-            ? `Bugün (${formatDateTR(todayIso)}) için kayıtlı ${list.length} keşif dosyası bulundu. Toplam tahmini süre **${calc.formattedTotalDuration}** (~${calc.roadMinutes} dk yol / ${calc.roundTripKm} km + ~${calc.fieldMinutes} dk saha incelemesi; tahmini dönüş: ${calc.estimatedReturnTime}).`
-            : `Bugün (${formatDateTR(todayIso)}) için takvimde kayıtlı keşif bulunmuyor. En yakın keşif günü olan **${formatDateTR(nextScheduledDate)}** tarihindeki ${nextDayList.length} dosyayı aşağıda inceleyebilirsiniz.`,
+            ? `Bugün (${formatDateTR(todayIso)}) için kayıtlı ${list.length} aktif keşif dosyası bulundu. Toplam tahmini süre **${calc.formattedTotalDuration}** (~${calc.roadMinutes} dk yol / ${calc.roundTripKm} km + ~${calc.fieldMinutes} dk saha incelemesi; tahmini dönüş: ${calc.estimatedReturnTime}).`
+            : `Bugün (${formatDateTR(todayIso)}) için takvimde kayıtlı aktif keşif bulunmuyor. En yakın keşif günü olan **${formatDateTR(nextScheduledDate)}** tarihindeki ${nextDayList.length} dosyayı aşağıda inceleyebilirsiniz.`,
         matchedRecords: list.length > 0 ? list : nextDayList,
         statsBadges:
           list.length > 0
@@ -493,16 +503,16 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
     // 4. Yarınki keşifler
     if (q.includes("yarın")) {
-      const list = inspections.filter((r) => r.date === tomorrowIso);
+      const list = activeInspections.filter((r) => r.date === tomorrowIso);
       const calc = computeInspectionDurationBreakdown(list);
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Yarınki Keşif Programı (${formatDateTR(tomorrowIso)})`,
         explanation:
           list.length > 0
-            ? `Yarın (${formatDateTR(tomorrowIso)}) için planlanmış ${list.length} keşif dosyası mevcut. Toplam tahmini süre **${calc.formattedTotalDuration}** (~${calc.roundTripKm} km).`
-            : `Yarın (${formatDateTR(tomorrowIso)}) için planlanmış herhangi bir keşif bulunmuyor.`,
+            ? `Yarın (${formatDateTR(tomorrowIso)}) için planlanmış ${list.length} aktif keşif dosyası mevcut. Toplam tahmini süre **${calc.formattedTotalDuration}** (~${calc.roundTripKm} km).`
+            : `Yarın (${formatDateTR(tomorrowIso)}) için planlanmış herhangi bir aktif keşif bulunmuyor.`,
         matchedRecords: list,
         statsBadges: [
           { label: "Tarih", value: formatDateTR(tomorrowIso) },
@@ -511,6 +521,34 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
             ? [{ label: "Tahmini Süre", value: calc.formattedTotalDuration }]
             : []),
         ],
+        timestamp: new Date().toLocaleTimeString("tr-TR", {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+      };
+    }
+
+    // 4.5. En yakın keşif / en yakın tarih sorgusu (Branch 8 kümeleme ile çakışmasın)
+    if (q.includes("en yakın keşif") || q.includes("en yakın tarih")) {
+      const list = activeInspections.filter((r) => r.date === nextScheduledDate);
+      const calc = computeInspectionDurationBreakdown(list);
+      return {
+        id: nextAnsId(),
+        query: rawQuery,
+        summaryTitle: `En Yakın Keşif Günü (${formatDateTR(nextScheduledDate)})`,
+        explanation:
+          list.length > 0
+            ? `Takvimdeki en yakın aktif keşif günü **${formatLongDateTR(nextScheduledDate)}** olup toplam **${list.length} dosya (${calc.parcelCount} parsel)** bulunmaktadır. Tahmini süre **${calc.formattedTotalDuration}** (~${calc.roundTripKm} km).`
+            : `Sistemde henüz planlanmış aktif keşif dosyası bulunmuyor.`,
+        matchedRecords: list,
+        statsBadges:
+          list.length > 0
+            ? [
+                { label: "En Yakın Gün", value: formatDateTR(nextScheduledDate) },
+                { label: "Dosya Sayısı", value: `${list.length} Dosya` },
+                { label: "Tahmini Süre", value: calc.formattedTotalDuration },
+              ]
+            : [{ label: "Durum", value: "Aktif Kayıt Yok" }],
         timestamp: new Date().toLocaleTimeString("tr-TR", {
           hour: "2-digit",
           minute: "2-digit",
@@ -530,6 +568,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     ) {
       const dateCounts: Record<string, InspectionRecord[]> = {};
       activeInspections.forEach((r) => {
+        if (!r.date) return;
         if (!dateCounts[r.date]) dateCounts[r.date] = [];
         dateCounts[r.date].push(r);
       });
@@ -537,7 +576,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         a.localeCompare(b)
       );
 
-      // Find next 5 weekdays that have 0 inspections
+      // Find next 4 weekdays that have 0 inspections
       const freeWeekdays: string[] = [];
       const cursor = new Date();
       for (let i = 1; i <= 21 && freeWeekdays.length < 4; i++) {
@@ -558,7 +597,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         .join(", ");
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Takvim Yoğunluğu & Müsait Keşif Günleri`,
         explanation: `Sistemde toplam **${busyDays.length} farklı günde** planlanmış keşif bulunmaktadır (${summaryList || "Kayıt yok"}). Yeni keşif planlamak için önümüzdeki en uygun **boş hafta içi günler**: **${freeWeekdays.join(", ")}**. Mevcut keşiflerle aynı koridorda birleştirme yapmak isterseniz aşağıdaki planlı günleri tercih edebilirsiniz.`,
@@ -606,7 +645,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       });
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Mahkeme Heyeti (Hakim / Katip / Mübaşir) Katılım Analizi`,
         explanation:
@@ -642,7 +681,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           r.status === "planlandi"
       );
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: "Keşif Zaptı Hazırlanacak / Bekleyen Dosyalar",
         explanation: `Sistemde zaptı hazırlanabilecek veya bekleyen ${list.length} keşif dosyası listelendi. Herhangi bir dosyanın yanındaki "Zapt Hazırla" butonuyla Word (.doc) çıktısını anında alabilirsiniz.`,
@@ -664,7 +703,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     // 8. Aynı mahalledeki / yakın keşif önerileri
     if (
       q.includes("aynı mahalle") ||
-      q.includes("yakın") ||
+      (q.includes("yakın") &&
+        !q.includes("en yakın keşif") &&
+        !q.includes("en yakın tarih")) ||
       q.includes("birleştir") ||
       q.includes("komşu")
     ) {
@@ -679,7 +720,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       const flat = clusters.flat();
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: "Aynı Mahallede / Yakın Konumdaki Keşif Kümeleri",
         explanation:
@@ -705,6 +746,19 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           q.includes(ex.fullName.toLocaleLowerCase("tr-TR")) ||
           q.includes(ex.title.toLocaleLowerCase("tr-TR"))
       );
+      const specialtyKeywords = [
+        "fen",
+        "ziraat",
+        "inşaat",
+        "makine",
+        "harita",
+        "mimar",
+        "mobilya",
+        "elektrik",
+        "otomotiv",
+        "gayrimenkul",
+      ].filter((kw) => q.includes(kw));
+
       const list = inspections.filter((r) => {
         const expText = (r.experts || "").toLocaleLowerCase("tr-TR");
         if (matchedExp.length > 0) {
@@ -714,17 +768,14 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               expText.includes(me.title.toLocaleLowerCase("tr-TR").split(" ")[0])
           );
         }
-        return (
-          (q.includes("fen") && expText.includes("fen")) ||
-          (q.includes("ziraat") && expText.includes("ziraat")) ||
-          (q.includes("inşaat") && expText.includes("inşaat")) ||
-          (q.includes("makine") && expText.includes("makine")) ||
-          Boolean(r.experts)
-        );
+        if (specialtyKeywords.length > 0) {
+          return specialtyKeywords.some((kw) => expText.includes(kw));
+        }
+        return Boolean(r.experts);
       });
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Bilirkişi & Heyet Sorgu Sonucu (${list.length} Dosya)`,
         explanation: `Sistemde kayıtlı ${registeredExperts.length} mahkeme bilirkişisi ve sorgunuzla eşleşen ${list.length} keşif dosyası bulundu.`,
@@ -757,13 +808,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           : q.includes("çatalpınar") || q.includes("catalpinar")
           ? "Çatalpınar"
           : "Fatsa";
-      const list = inspections.filter((r) => r.district === targetDist);
+      const list = activeInspections.filter((r) => r.district === targetDist);
       const calc = computeInspectionDurationBreakdown(list);
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `${targetDist} İlçesi Keşif Kayıtları (${list.length} Dosya)`,
-        explanation: `${targetDist} ilçesine ait toplam ${list.length} keşif dosyası bulundu. Bu dosyaların toplam tahmini saha+yol süresi **${calc.formattedTotalDuration}**, gidiş-dönüş mesafesi **~${calc.roundTripKm} km**'dir.`,
+        explanation: `${targetDist} ilçesine ait toplam ${list.length} aktif keşif dosyası bulundu. Bu dosyaların toplam tahmini saha+yol süresi **${calc.formattedTotalDuration}**, gidiş-dönüş mesafesi **~${calc.roundTripKm} km**'dir.`,
         matchedRecords: list,
         statsBadges: [
           { label: "İlçe", value: targetDist },
@@ -788,7 +839,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         isPostponed ? r.status === "ertelendi" : r.status === "yapildi"
       );
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: isPostponed
           ? `Ertelenen Keşif Dosyaları (${list.length})`
@@ -828,7 +879,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       const calcAll = computeInspectionDurationBreakdown(activeInspections);
 
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `Genel Keşif, Parsel & Süre Özeti`,
         explanation: `Sistemde toplam **${inspections.length} keşif dosyası** (${completedCount} tamamlanan, ${activeInspections.length - completedCount} bekleyen/planlanan), **${totalParcels} parsel/bağımsız bölüm** ve **${totalArea.toLocaleString("tr-TR")} m²** taşınmaz alanı kayıtlıdır. En yakın keşif günü **${formatDateTR(nextScheduledDate)}** olup tüm aktif keşiflerin toplam tahmini süresi **${calcAll.formattedTotalDuration}** olarak hesaplanmıştır.`,
@@ -845,7 +896,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       };
     }
 
-    // 13. Smart Multi-Keyword Token Search (Esas No, Mahalle, Ada/Parsel, Dava Türü, Notlar) + Helpful Fallback
+    // 13. Smart Multi-Keyword Token Search (Esas No, Mahalle, Ada/Parsel, Plaka, Dava Türü, Notlar) + Helpful Fallback
     const stopWords = new Set([
       "mahallesi",
       "mahallesindeki",
@@ -891,9 +942,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     const matched =
       tokens.length > 0
         ? inspections.filter((r) => {
+            const parcelsHay = (r.parcels || [])
+              .map(
+                (p) =>
+                  `${p.neighborhood || ""} ${p.adaNo || ""}/${p.parselNo || ""} ${p.adaNo || ""} ${p.parselNo || ""} ${p.nitelik || ""}`
+              )
+              .join(" ");
             const hay = `${r.esasNo} ${r.district} ${r.neighborhood} ${
               r.caseType
-            } ${r.adaNo || ""} ${r.parselNo || ""} ${r.addressDetail || ""} ${
+            } ${r.adaNo || ""} ${r.parselNo || ""} ${parcelsHay} ${
+              r.vehicleInfo?.plateNo || ""
+            } ${r.vehicleInfo?.brandModel || ""} ${r.addressDetail || ""} ${
               r.partyName || ""
             } ${r.experts || ""} ${r.notes || ""} ${r.judgeName || ""} ${
               r.clerkName || ""
@@ -905,7 +964,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     if (matched.length > 0) {
       const calc = computeInspectionDurationBreakdown(matched);
       return {
-        id: `ans-${Date.now()}`,
+        id: nextAnsId(),
         query: rawQuery,
         summaryTitle: `"${rawQuery}" Sorgusu İçin ${matched.length} Dosya Bulundu`,
         explanation: `Sorgunuzdaki anahtar kelimelerle eşleşen **${matched.length} keşif dosyası** (${calc.parcelCount} parsel) bulundu. Bu dosyaların toplam tahmini saha ve yol süresi **${calc.formattedTotalDuration}** (~${calc.roundTripKm} km gidiş-dönüş) olarak hesaplanmıştır.`,
@@ -929,7 +988,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     const nextCalc = computeInspectionDurationBreakdown(nextDayList);
 
     return {
-      id: `ans-${Date.now()}`,
+      id: nextAnsId(),
       query: rawQuery,
       summaryTitle: `Keşif Planlama & Süre Özeti (${formatDateTR(nextScheduledDate)})`,
       explanation: `Sorgunuz için sistemdeki güncel keşif programı incelendi: Bugün (${formatDateTR(todayIso)}) ${
@@ -963,13 +1022,20 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   };
 
   const handleRunQuery = async (customText?: string) => {
+    if (isThinking) return;
     const text = (customText ?? queryInput).trim();
     if (!text) return;
 
+    const currentTodayIso = getLocalTodayIso();
     setIsThinking(true);
-    const localAns = evaluateNaturalQuery(text);
+    const localAns = evaluateNaturalQuery(text, currentTodayIso);
     setHistory((prev) => [localAns, ...prev]);
     if (!customText) setQueryInput("");
+
+    if (isStaticOnlyHost()) {
+      setIsThinking(false);
+      return;
+    }
 
     // Also try server-side conversational Gemini enrichment if available
     try {
@@ -999,23 +1065,22 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: text,
-          todayIso,
+          todayIso: currentTodayIso,
           inspectionsSummary,
           expertsSummary,
           localAnswer: localAns.explanation,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.answer && data.source === "gemini") {
-          setHistory((prev) =>
-            prev.map((item) =>
-              item.id === localAns.id
-                ? { ...item, explanation: data.answer }
-                : item
-            )
-          );
-        }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data?.answer && data.source === "gemini") {
+        setHistory((prev) =>
+          prev.map((item) =>
+            item.id === localAns.id
+              ? { ...item, explanation: data.answer }
+              : item
+          )
+        );
       }
     } catch {
       // Local deterministic answer is already rendered seamlessly
@@ -1101,8 +1166,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               <button
                 key={sq}
                 type="button"
+                disabled={isThinking}
                 onClick={() => handleRunQuery(sq)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#246B73] hover:text-[#246B73] transition-colors"
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#246B73] hover:text-[#246B73] transition-colors disabled:opacity-50"
               >
                 {sq}
               </button>
@@ -1128,32 +1194,35 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               <div className="flex flex-wrap justify-center gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={isThinking}
                   onClick={() =>
                     handleRunQuery("Bugünkü keşifler ne kadar sürer?")
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#246B73] px-3.5 py-2 text-xs font-bold text-white"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#246B73] px-3.5 py-2 text-xs font-bold text-white disabled:opacity-50"
                 >
                   <Clock className="h-3.5 w-3.5" />
                   <span>Bugünkü Keşifler Ne Kadar Sürer?</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isThinking}
                   onClick={() =>
                     handleRunQuery(
                       "En yakın keşif günü ne kadar sürer ve kaçta biter?"
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                 >
                   <Route className="h-3.5 w-3.5 text-[#246B73]" />
                   <span>En Yakın Keşif Günü Süresi</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isThinking}
                   onClick={() =>
                     handleRunQuery("Toplam kaç km yol gideceğiz?")
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                 >
                   <BarChart3 className="h-3.5 w-3.5 text-[#397FA5]" />
                   <span>Toplam Kaç KM Yol Gideceğiz?</span>
@@ -1180,7 +1249,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   </span>
                 </div>
 
-                <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+                <p className="whitespace-pre-line text-xs sm:text-sm text-slate-700 leading-relaxed">
                   {ans.explanation.split("**").map((part, idx) =>
                     idx % 2 === 1 ? (
                       <strong key={idx} className="font-bold text-slate-900">
@@ -1216,38 +1285,41 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       İlgili Keşif Dosyaları ({ans.matchedRecords.length})
                     </div>
                     <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50/50 max-h-64 overflow-y-auto">
-                      {ans.matchedRecords.slice(0, 12).map((rec) => (
+                      {ans.matchedRecords.slice(0, 12).map((rec) => {
+                        const liveRec =
+                          inspections.find((x) => x.id === rec.id) || rec;
+                        return (
                         <div
-                          key={rec.id}
+                          key={liveRec.id}
                           className="flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between hover:bg-white transition-colors"
                         >
                           <div className="space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5 text-xs">
                               <span className="font-mono font-bold text-slate-900">
-                                {rec.esasNo}
+                                {liveRec.esasNo}
                               </span>
                               <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-800">
-                                {rec.district}
+                                {liveRec.district}
                               </span>
                               <span className="font-semibold text-slate-800">
-                                {rec.neighborhood}
+                                {liveRec.neighborhood}
                               </span>
-                              {rec.parselNo && (
+                              {liveRec.parselNo && (
                                 <span className="font-mono text-[11px] font-bold text-amber-800">
-                                  ({rec.adaNo || "0"}/{rec.parselNo})
+                                  ({liveRec.adaNo || "0"}/{liveRec.parselNo})
                                 </span>
                               )}
                             </div>
                             <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                               <span className="inline-flex items-center gap-1 font-mono">
                                 <Calendar className="h-3 w-3 text-[#246B73]" />
-                                {formatDateTR(rec.date)} · {rec.time}
+                                {formatDateTR(liveRec.date)} · {liveRec.time}
                               </span>
                               <span>·</span>
-                              <span>{rec.caseType}</span>
+                              <span>{liveRec.caseType}</span>
                               <span>·</span>
                               <span className="font-mono font-semibold text-[#246B73]">
-                                {rec.distanceKm} km (~{rec.durationMin} dk yol)
+                                {liveRec.distanceKm} km (~{liveRec.durationMin} dk yol)
                               </span>
                             </div>
                           </div>
@@ -1256,7 +1328,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                onOpenParcelOnMap(rec);
+                                onOpenParcelOnMap(liveRec);
                                 onClose();
                               }}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#246B73] hover:text-[#246B73]"
@@ -1267,7 +1339,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                onPrepareMinutesForRecord(rec.id);
+                                onPrepareMinutesForRecord(liveRec.id);
                                 onClose();
                               }}
                               className="inline-flex items-center gap-1 rounded-lg bg-[#246B73] px-2.5 py-1 text-[11px] font-bold text-white hover:opacity-95"
@@ -1279,9 +1351,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                               type="button"
                               onClick={() => {
                                 if (onEditInspection) {
-                                  onEditInspection(rec);
+                                  onEditInspection(liveRec);
                                 } else if (onSelectInspectionToEdit) {
-                                  onSelectInspectionToEdit(rec);
+                                  onSelectInspectionToEdit(liveRec);
                                 }
                                 onClose();
                               }}
@@ -1292,7 +1364,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                             </button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}

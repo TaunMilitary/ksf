@@ -13,6 +13,7 @@ import {
   formatLongDateTR,
   formatVehicleLabel,
 } from "./geoService";
+import { hydrateRecordsMedia } from "./mediaStorageService";
 
 export const STATUS_LABELS: Record<InspectionStatus, string> = {
   planlandi: "Planlandı",
@@ -105,6 +106,15 @@ export function filterRecordsByPeriod(
   };
 }
 
+function loadHtmlImage(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
 /**
  * Türkçe karakterleri (%100 kusursuz İ, Ş, Ğ, Ü, Ö, Ç desteği ile) yüksek çözünürlüklü
  * A4 Canvas katmanı üzerinden PDF sayfalarına işleyip doğrudan .pdf olarak indirir.
@@ -115,11 +125,39 @@ export async function exportInspectionsToPdf(
   referenceDate: string,
   weatherMap: Record<string, WeatherForecast>
 ): Promise<string> {
-  const { filtered, title, subtitle } = filterRecordsByPeriod(
+  const { filtered: rawFiltered, title, subtitle } = filterRecordsByPeriod(
     records,
     period,
     referenceDate
   );
+
+  // IndexedDB'de saklanan saha fotoğraflarını PDF üretimi öncesinde yükle
+  const filtered = await hydrateRecordsMedia(rawFiltered);
+
+  const reportPhotos: {
+    esasNo: string;
+    district: string;
+    neighborhood: string;
+    date: string;
+    caption: string;
+    takenAt: string;
+    dataUrl: string;
+  }[] = [];
+  for (const rec of filtered) {
+    for (const ph of rec.photos || []) {
+      if (ph.includeInReport !== false && ph.dataUrl) {
+        reportPhotos.push({
+          esasNo: rec.esasNo,
+          district: rec.district,
+          neighborhood: rec.neighborhood,
+          date: rec.date,
+          caption: ph.caption || `${rec.esasNo} Saha Fotoğrafı`,
+          takenAt: ph.takenAt || "",
+          dataUrl: ph.dataUrl,
+        });
+      }
+    }
+  }
 
   // A4 Landscape dimensions in mm: 297 x 210
   const doc = new jsPDF({
@@ -129,7 +167,13 @@ export async function exportInspectionsToPdf(
   });
 
   const rowsPerPage = 7;
-  const totalPages = Math.max(1, Math.ceil(filtered.length / rowsPerPage));
+  const tablePages = Math.max(1, Math.ceil(filtered.length / rowsPerPage));
+  const photosPerPage = 4;
+  const photoAppendixPages =
+    reportPhotos.length > 0
+      ? Math.ceil(reportPhotos.length / photosPerPage)
+      : 0;
+  const totalPages = tablePages + photoAppendixPages;
 
   const totalKm = filtered
     .reduce((acc, r) => acc + (r.distanceKm || 0) * 2, 0)
@@ -143,7 +187,7 @@ export async function exportInspectionsToPdf(
     (r) => r.status === "iptal_edildi"
   ).length;
 
-  for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
+  for (let pageIdx = 0; pageIdx < tablePages; pageIdx++) {
     if (pageIdx > 0) {
       doc.addPage("a4", "landscape");
     }
@@ -481,6 +525,145 @@ export async function exportInspectionsToPdf(
 
     const imgData = canvas.toDataURL("image/jpeg", 0.95);
     doc.addImage(imgData, "JPEG", 0, 0, 297, 210);
+  }
+
+  // Saha Fotoğraf Eki Sayfaları (2x2 ızgara, her sayfada en fazla 4 fotoğraf)
+  for (let pIdx = 0; pIdx < photoAppendixPages; pIdx++) {
+    doc.addPage("a4", "landscape");
+    const pageNum = tablePages + pIdx + 1;
+    const chunk = reportPhotos.slice(
+      pIdx * photosPerPage,
+      (pIdx + 1) * photosPerPage
+    );
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 2376;
+    canvas.height = 1680;
+    const ctx = canvas.getContext("2d")!;
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Header Banner
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(80, 65, canvas.width - 160, 125);
+    ctx.fillStyle = "#10b981";
+    ctx.fillRect(80, 65, 14, 125);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 30px 'Plus Jakarta Sans', sans-serif";
+    ctx.fillText(
+      "SAHA FOTOĞRAF EKİ (RAPORA DAHİL EDİLEN GÖRSELLER)",
+      125,
+      118
+    );
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "500 20px 'Plus Jakarta Sans', sans-serif";
+    ctx.fillText(title, 125, 158);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#10b981";
+    ctx.font = "bold 20px 'JetBrains Mono', monospace";
+    ctx.fillText(
+      `Toplam ${reportPhotos.length} Fotoğraf · Ek ${pIdx + 1}/${photoAppendixPages}`,
+      canvas.width - 115,
+      118
+    );
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "400 16px 'JetBrains Mono', monospace";
+    ctx.fillText(
+      `Rapor Tarihi: ${new Date().toLocaleDateString("tr-TR")} | Sayfa ${pageNum}/${totalPages}`,
+      canvas.width - 115,
+      156
+    );
+    ctx.textAlign = "left";
+
+    // 2x2 Grid
+    const marginX = 80;
+    const gridTop = 225;
+    const gapX = 36;
+    const gapY = 34;
+    const cellW = (canvas.width - marginX * 2 - gapX) / 2; // 1090 px
+    const cellH = 660;
+
+    for (let i = 0; i < chunk.length; i++) {
+      const ph = chunk[i];
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      const x = marginX + col * (cellW + gapX);
+      const y = gridTop + row * (cellH + gapY);
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(x, y, cellW, cellH);
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, cellW, cellH);
+
+      // Top metadata strip
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(x, y, cellW, 52);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 19px 'JetBrains Mono', monospace";
+      ctx.fillText(
+        `${ph.esasNo} · [${ph.district}] ${ph.neighborhood}`.slice(0, 62),
+        x + 18,
+        y + 33
+      );
+
+      // Image frame (contain preserving aspect ratio)
+      const frameX = x + 18;
+      const frameY = y + 66;
+      const frameW = cellW - 36;
+      const frameH = 492;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(frameX, frameY, frameW, frameH);
+
+      const img = await loadHtmlImage(ph.dataUrl);
+      if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const scale = Math.min(
+          frameW / img.naturalWidth,
+          frameH / img.naturalHeight
+        );
+        const drawW = img.naturalWidth * scale;
+        const drawH = img.naturalHeight * scale;
+        const drawX = frameX + (frameW - drawW) / 2;
+        const drawY = frameY + (frameH - drawH) / 2;
+        ctx.drawImage(img, drawX, drawY, drawW, drawH);
+      } else {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "600 20px 'Plus Jakarta Sans', sans-serif";
+        ctx.fillText(
+          "Görsel yüklenemedi (yerel cihaz belleğinde bulunamadı)",
+          frameX + 24,
+          frameY + frameH / 2
+        );
+      }
+
+      // Bottom caption & timestamp
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 19px 'Plus Jakarta Sans', sans-serif";
+      ctx.fillText((ph.caption || "").slice(0, 74), x + 18, y + 596);
+
+      ctx.fillStyle = "#475569";
+      ctx.font = "500 16px 'JetBrains Mono', monospace";
+      ctx.fillText(
+        `Çekim: ${ph.takenAt || formatDateTR(ph.date)}`,
+        x + 18,
+        y + 632
+      );
+    }
+
+    // Footer
+    ctx.fillStyle = "#64748b";
+    ctx.font = "500 17px 'Plus Jakarta Sans', sans-serif";
+    ctx.fillText(
+      `T.C. Fatsa Adliyesi · Sulh Hukuk Mahkemesi Kalemi · Saha Fotoğraf Eki — Sayfa ${pageNum}/${totalPages}`,
+      80,
+      canvas.height - 50
+    );
+
+    const appendixImgData = canvas.toDataURL("image/jpeg", 0.92);
+    doc.addImage(appendixImgData, "JPEG", 0, 0, 297, 210);
   }
 
   const fileName = `Fatsa_Adliyesi_${

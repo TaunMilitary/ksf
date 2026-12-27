@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -30,6 +30,7 @@ import {
   formatDateTR,
   formatLongDateTR,
   formatVehicleLabel,
+  getLocalTodayIso,
 } from "../services/geoService";
 import { STATUS_LABELS } from "../services/pdfService";
 
@@ -99,14 +100,33 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   onUpdateStatus,
   onDeleteRecord,
 }) => {
-  const initialDate = useMemo(() => new Date(), []);
+  const initialDate = useMemo(() => {
+    if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+      const [y, m, d] = selectedDate.split("-").map(Number);
+      return new Date(y, m - 1, d);
+    }
+    return new Date();
+  }, []);
   const [currentYear, setCurrentYear] = useState(initialDate.getFullYear());
   const [currentMonth, setCurrentMonth] = useState(initialDate.getMonth());
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+      const [y, m] = selectedDate.split("-").map(Number);
+      if (y && m >= 1 && m <= 12) {
+        setCurrentYear(y);
+        setCurrentMonth(m - 1);
+      }
+    }
+    setConfirmDeleteId(null);
+  }, [selectedDate]);
 
   // Group inspections by YYYY-MM-DD
   const groupedByDate = useMemo(() => {
     const map = new Map<string, InspectionRecord[]>();
     for (const rec of inspections) {
+      if (!rec.date) continue;
       const list = map.get(rec.date) || [];
       list.push(rec);
       map.set(rec.date, list);
@@ -114,7 +134,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     for (const [k, list] of map.entries()) {
       map.set(
         k,
-        list.sort((a, b) => a.time.localeCompare(b.time))
+        list.sort((a, b) => (a.time || "").localeCompare(b.time || ""))
       );
     }
     return map;
@@ -169,7 +189,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     }
   };
 
-  const todayStr = new Date().toISOString().split("T")[0];
+  const todayStr = getLocalTodayIso();
   const activeDayRecords = selectedDate
     ? groupedByDate.get(selectedDate) || []
     : [];
@@ -179,7 +199,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       (r) => r.status !== "iptal_edildi"
     );
     if (activeOnly.length === 0) return 0;
-    const maxDist = Math.max(...activeOnly.map((r) => r.distanceKm));
+    const maxDist = Math.max(...activeOnly.map((r) => Number(r.distanceKm) || 0));
     const extraStopsKm =
       activeOnly.length > 1 ? (activeOnly.length - 1) * 4.5 : 0;
     return Number((maxDist * 2 + extraStopsKm).toFixed(1));
@@ -215,7 +235,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     `${currentYear}-${String(currentMonth + 1).padStart(2, "0")}`
                   )
                 }
-                className="flex items-center gap-1.5 rounded-xl bg-[#16845B] px-3 py-1.5 text-xs font-bold text-white hover:opacity-95 whitespace-nowrap shadow-xs"
+                className="flex items-center gap-1.5 rounded-xl bg-[#16845B] px-3 py-1.5 text-xs font-bold text-white hover:opacity-95 shadow-xs"
                 title={`${MONTH_NAMES_TR[currentMonth]} ${currentYear} yapılan keşifler Excel raporunu aç`}
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -250,73 +270,82 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
         </div>
 
-        {/* Weekday Headers */}
-        <div className="mt-4 grid grid-cols-7 gap-1.5 text-center text-xs font-semibold text-slate-500">
-          {DAY_HEADERS_TR.map((dayName) => (
-            <div key={dayName} className="py-1.5">
-              {dayName}
-            </div>
-          ))}
-        </div>
-
-        {/* Calendar Cells */}
-        <div className="mt-1 grid grid-cols-7 gap-1.5">
-          {calendarDays.map((cell, idx) => {
-            if (!cell.day || !cell.dateStr) {
-              return (
-                <div
-                  key={`empty-${idx}`}
-                  className="min-h-[92px] rounded-xl bg-slate-50/60"
-                />
-              );
-            }
-
-            const isSelected = selectedDate === cell.dateStr;
-            const isToday = todayStr === cell.dateStr;
-            const count = cell.records.length;
-            const firstWeather =
-              count > 0 ? weatherMap[cell.records[0].id] : undefined;
-
-            return (
-              <button
-                key={cell.dateStr}
-                onClick={() => onSelectDate(cell.dateStr!)}
-                className={`group flex min-h-[92px] flex-col justify-between rounded-xl border p-2 text-left transition-all ${
-                  isSelected
-                    ? "border-[#246B73] bg-[#246B73]/8 ring-2 ring-[#246B73]/20"
-                    : count > 0
-                    ? "border-slate-200 bg-white hover:border-[#246B73]"
-                    : "border-slate-100 bg-white hover:border-slate-300"
-                }`}
-              >
-                <div className="flex w-full items-center justify-between">
-                  <div className="flex items-center gap-1">
-                    <span
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md text-xs font-semibold tabular-nums ${
-                        isToday
-                          ? "bg-[#1B2733] text-white"
-                          : isSelected
-                          ? "text-[#246B73] font-bold"
-                          : "text-slate-700"
-                      }`}
-                    >
-                      {cell.day}
-                    </span>
-                    {firstWeather &&
-                      renderWeatherIcon(firstWeather.condition, "h-3.5 w-3.5")}
-                  </div>
-                  {count > 0 && (
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${
-                        count >= 3
-                          ? "bg-amber-100 text-amber-900"
-                          : "bg-[#246B73]/12 text-[#246B73]"
-                      }`}
-                    >
-                      {count} Keşif
-                    </span>
-                  )}
+        <div className="overflow-x-auto pb-1">
+          <div className="min-w-[540px]">
+            {/* Weekday Headers */}
+            <div className="mt-4 grid grid-cols-7 gap-1.5 text-center text-xs font-semibold text-slate-500">
+              {DAY_HEADERS_TR.map((dayName) => (
+                <div key={dayName} className="py-1.5">
+                  {dayName}
                 </div>
+              ))}
+            </div>
+
+            {/* Calendar Cells */}
+            <div className="mt-1 grid grid-cols-7 gap-1.5">
+              {calendarDays.map((cell, idx) => {
+                if (!cell.day || !cell.dateStr) {
+                  return (
+                    <div
+                      key={`empty-${idx}`}
+                      className="min-h-[92px] rounded-xl bg-slate-50/60"
+                    />
+                  );
+                }
+
+                const isSelected = selectedDate === cell.dateStr;
+                const isToday = todayStr === cell.dateStr;
+                const activeCellRecords = cell.records.filter(
+                  (r) => r.status !== "iptal_edildi"
+                );
+                const count = activeCellRecords.length;
+                const firstWeather =
+                  activeCellRecords.length > 0
+                    ? weatherMap[activeCellRecords[0].id]
+                    : cell.records.length > 0
+                    ? weatherMap[cell.records[0].id]
+                    : undefined;
+
+                return (
+                  <button
+                    key={cell.dateStr}
+                    onClick={() => onSelectDate(cell.dateStr!)}
+                    className={`group flex min-h-[92px] flex-col justify-between rounded-xl border p-2 text-left transition-all ${
+                      isSelected
+                        ? "border-[#246B73] bg-[#246B73]/8 ring-2 ring-[#246B73]/20"
+                        : count > 0
+                        ? "border-slate-200 bg-white hover:border-[#246B73]"
+                        : "border-slate-100 bg-white hover:border-slate-300"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <div className="flex items-center gap-1">
+                        <span
+                          className={`inline-flex h-6 w-6 items-center justify-center rounded-md text-xs font-semibold tabular-nums ${
+                            isToday
+                              ? "bg-[#246B73] text-white"
+                              : isSelected
+                              ? "text-[#246B73] font-bold"
+                              : "text-slate-700"
+                          }`}
+                        >
+                          {cell.day}
+                        </span>
+                        {firstWeather &&
+                          renderWeatherIcon(firstWeather.condition, "h-3.5 w-3.5")}
+                      </div>
+                      {count > 0 && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${
+                            count >= 3
+                              ? "bg-amber-100 text-amber-900"
+                              : "bg-[#246B73]/12 text-[#246B73]"
+                          }`}
+                        >
+                          {count} Keşif
+                        </span>
+                      )}
+                    </div>
 
                 {count > 0 ? (
                   <div className="mt-1.5 space-y-1 w-full overflow-hidden">
@@ -361,6 +390,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </button>
             );
           })}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -432,13 +463,36 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                               <span>Düzenle</span>
                             </button>
                           )}
-                          <button
-                            onClick={() => onDeleteRecord(rec.id)}
-                            className="text-slate-400 hover:text-red-600 p-0.5"
-                            title="Keşfi Sil"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {confirmDeleteId === rec.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeleteRecord(rec.id);
+                                  setConfirmDeleteId(null);
+                                }}
+                                className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-rose-700"
+                              >
+                                Silinsin mi?
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"
+                              >
+                                Vazgeç
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(rec.id)}
+                              className="text-slate-400 hover:text-red-600 p-0.5"
+                              title="Keşfi Sil"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -632,19 +686,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onShareDailyRoute(selectedDate)}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap shrink-0"
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 text-center"
                   >
-                    <Share2 className="h-4 w-4" />
-                    {formatDateTR(selectedDate)} Güzergahını Paylaş (Duraklar & Dosya No)
+                    <Share2 className="h-4 w-4 shrink-0" />
+                    <span>{formatDateTR(selectedDate)} Güzergahını Paylaş (Duraklar & Dosya No)</span>
                   </button>
                 )}
 
                 <button
                   onClick={() => onOpenOnMap(selectedDate)}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 text-center"
                 >
-                  <Navigation className="h-4 w-4 text-emerald-400" />
-                  {formatDateTR(selectedDate)} Güzergahını & Parselleri Haritada Çiz
+                  <Navigation className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <span>{formatDateTR(selectedDate)} Güzergahını & Parselleri Haritada Çiz</span>
                 </button>
               </div>
             </div>

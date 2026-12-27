@@ -21,6 +21,12 @@ import {
   InspectionVoiceNote,
 } from "../types";
 import { formatDateTR } from "../services/geoService";
+import {
+  deleteMediaItem,
+  hydrateRecordMedia,
+  isMediaDbAvailable,
+  saveMediaItem,
+} from "../services/mediaStorageService";
 
 interface FieldMediaNotesModalProps {
   record: InspectionRecord | null;
@@ -52,6 +58,7 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
   // Photo Upload State
   const [photoCaptionInput, setPhotoCaptionInput] = useState("");
   const [isProcessingPhoto, setIsProcessingPhoto] = useState(false);
+  const [isIdbReady, setIsIdbReady] = useState<boolean>(false);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -59,26 +66,25 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
   const audioChunksRef = useRef<Blob[]>([]);
   const recognitionRef = useRef<any>(null);
   const timerRef = useRef<number | null>(null);
+  const activeRecordIdRef = useRef<string | null>(null);
+  const isStartingRef = useRef<boolean>(false);
+  const discardStopRef = useRef<boolean>(false);
+  const pendingNewMediaIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedMediaIdsRef = useRef<Set<string>>(new Set());
+  const idbAvailableRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    if (record) {
-      setVoiceNotes(record.voiceNotes || []);
-      setPhotos(record.photos || []);
-      setHistoryLog(record.historyLog || []);
-      setGeneralNotes(record.notes || "");
-      setLiveTranscript("");
-      setRecordedAudioDataUrl(undefined);
-      setMicError(null);
-      setIsRecording(false);
-      setIsPaused(false);
-      setRecordingSec(0);
+  const cleanupPendingNewMedia = () => {
+    const ids = Array.from(pendingNewMediaIdsRef.current);
+    pendingNewMediaIdsRef.current.clear();
+    for (const id of ids) {
+      deleteMediaItem(id).catch(() => {});
     }
-    return () => {
-      stopAllRecordingStreams();
-    };
-  }, [record]);
+  };
 
-  const stopAllRecordingStreams = () => {
+  const stopAllRecordingStreams = (discardAudio = false) => {
+    if (discardAudio) {
+      discardStopRef.current = true;
+    }
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -92,53 +98,133 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
       recognitionRef.current = null;
     }
     if (mediaRecorderRef.current) {
+      const rec = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
       try {
-        if (mediaRecorderRef.current.state !== "inactive") {
-          mediaRecorderRef.current.stop();
+        if (rec.state !== "inactive") {
+          rec.stop();
         }
-        mediaRecorderRef.current.stream
-          ?.getTracks()
-          .forEach((t) => t.stop());
+        rec.stream?.getTracks().forEach((t) => t.stop());
       } catch {
         // ignore
       }
-      mediaRecorderRef.current = null;
     }
   };
 
+  useEffect(() => {
+    let cancelled = false;
+    activeRecordIdRef.current = record?.id || null;
+    discardStopRef.current = false;
+    isStartingRef.current = false;
+    pendingNewMediaIdsRef.current.clear();
+    pendingDeletedMediaIdsRef.current.clear();
+    if (record) {
+      setVoiceNotes(record.voiceNotes || []);
+      setPhotos(record.photos || []);
+      setHistoryLog(record.historyLog || []);
+      setGeneralNotes(record.notes || "");
+      setLiveTranscript("");
+      setRecordedAudioDataUrl(undefined);
+      setPhotoCaptionInput("");
+      setMicError(null);
+      setIsRecording(false);
+      setIsPaused(false);
+      setRecordingSec(0);
+
+      isMediaDbAvailable().then((avail) => {
+        if (!cancelled) {
+          idbAvailableRef.current = avail;
+          setIsIdbReady(avail);
+        }
+      });
+
+      hydrateRecordMedia(record).then((hydrated) => {
+        if (!cancelled && activeRecordIdRef.current === record.id) {
+          setVoiceNotes(hydrated.voiceNotes || []);
+          setPhotos(hydrated.photos || []);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+      activeRecordIdRef.current = null;
+      stopAllRecordingStreams(true);
+    };
+  }, [record]);
+
   if (!record) return null;
 
+  const handleCloseCancel = () => {
+    stopAllRecordingStreams(true);
+    cleanupPendingNewMedia();
+    pendingDeletedMediaIdsRef.current.clear();
+    onClose();
+  };
+
   const handleStartVoiceRecording = async () => {
+    if (isStartingRef.current || mediaRecorderRef.current) return;
+    isStartingRef.current = true;
+    discardStopRef.current = false;
     setMicError(null);
     setRecordedAudioDataUrl(undefined);
+    const startRecordId = record.id;
+    let stream: MediaStream | null = null;
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error(
           "Tarayıcınız ses kaydı özelliğini desteklemiyor. Metin alanından doğrudan sesli not dökümü yazabilirsiniz."
         );
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (activeRecordIdRef.current !== startRecordId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       audioChunksRef.current = [];
       const recorder = new MediaRecorder(stream);
+      const activeStream = stream;
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           audioChunksRef.current.push(ev.data);
         }
       };
       recorder.onstop = () => {
+        activeStream.getTracks().forEach((t) => t.stop());
+        if (discardStopRef.current || activeRecordIdRef.current !== startRecordId) {
+          audioChunksRef.current = [];
+          return;
+        }
         if (audioChunksRef.current.length > 0) {
-          const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
-          if (blob.size < 350000) {
+          const mimeType =
+            recorder.mimeType || audioChunksRef.current[0]?.type || "audio/webm";
+          const blob = new Blob(audioChunksRef.current, { type: mimeType });
+          audioChunksRef.current = [];
+          const maxBytes = idbAvailableRef.current ? 5 * 1024 * 1024 : 350000;
+          if (blob.size <= maxBytes) {
             const reader = new FileReader();
             reader.onloadend = () => {
-              if (typeof reader.result === "string") {
+              if (
+                activeRecordIdRef.current === startRecordId &&
+                typeof reader.result === "string"
+              ) {
                 setRecordedAudioDataUrl(reader.result);
               }
             };
+            reader.onerror = () => {
+              if (activeRecordIdRef.current === startRecordId) {
+                setMicError("Ses dosyası okunurken hata oluştu.");
+              }
+            };
             reader.readAsDataURL(blob);
+          } else {
+            const limitLabel = idbAvailableRef.current ? "5 MB" : "350 KB";
+            setMicError(
+              `Ses kaydı boyutu (${Math.round(
+                blob.size / 1024
+              )} KB) yerel depolama sınırını (${limitLabel}) aştığı için ses dosyası eklenemedi. Metin dökümünü düzenleyerek kaydedebilir veya daha kısa bir kayıt alabilirsiniz.`
+            );
           }
         }
-        stream.getTracks().forEach((t) => t.stop());
       };
 
       recorder.start(500);
@@ -162,6 +248,7 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
           rec.continuous = true;
           rec.interimResults = false;
           rec.onresult = (event: any) => {
+            if (activeRecordIdRef.current !== startRecordId) return;
             let chunk = "";
             for (let i = event.resultIndex; i < event.results.length; i++) {
               if (event.results[i].isFinal) {
@@ -181,11 +268,16 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
         }
       }
     } catch (err: any) {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
       setMicError(
         err?.message ||
           "Mikrofon izni verilmedi veya mikrofon bulunamadı. Notunuzu aşağıdaki metin kutusuna yazarak kaydedebilirsiniz."
       );
       setIsRecording(false);
+    } finally {
+      isStartingRef.current = false;
     }
   };
 
@@ -219,19 +311,36 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
   };
 
   const handleStopRecording = () => {
-    stopAllRecordingStreams();
+    stopAllRecordingStreams(false);
     setIsRecording(false);
     setIsPaused(false);
   };
 
-  const handleSaveVoiceNoteEntry = () => {
+  const handleSaveVoiceNoteEntry = async () => {
     const cleanText = liveTranscript.trim();
     if (!cleanText && !recordedAudioDataUrl) return;
+    const noteId = `vnote-${Date.now()}`;
+    let storageKey: string | undefined;
+    let sizeBytes: number | undefined;
+    if (recordedAudioDataUrl) {
+      const saved = await saveMediaItem(`audio:${record.id}:${noteId}`, {
+        kind: "audio",
+        recordId: record.id,
+        dataUrl: recordedAudioDataUrl,
+      });
+      if (saved.saved && saved.storageKey) {
+        storageKey = saved.storageKey;
+        sizeBytes = saved.sizeBytes;
+        pendingNewMediaIdsRef.current.add(saved.storageKey);
+      }
+    }
     const newEntry: InspectionVoiceNote = {
-      id: `vnote-${Date.now()}`,
+      id: noteId,
       transcript:
         cleanText || `Sesli saha kaydı (${recordingSec || 1} sn)`,
       audioDataUrl: recordedAudioDataUrl,
+      audioStorageKey: storageKey,
+      sizeBytes,
       durationSec: recordingSec || undefined,
       createdAt: new Date().toLocaleString("tr-TR"),
       author: authorLabel,
@@ -254,34 +363,70 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
   };
 
   const handleDeleteVoiceNote = (id: string) => {
+    const target = voiceNotes.find((v) => v.id === id);
+    if (target?.audioStorageKey) {
+      pendingDeletedMediaIdsRef.current.add(target.audioStorageKey);
+    }
     setVoiceNotes((prev) => prev.filter((v) => v.id !== id));
   };
 
   const handlePhotoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    const startRecordId = record.id;
+    const captionSnapshot = photoCaptionInput.trim();
+    const esasSnapshot = record.esasNo;
+    const neighSnapshot = record.neighborhood;
     setIsProcessingPhoto(true);
+    setMicError(null);
 
     const file = files[0];
     const reader = new FileReader();
     reader.onload = () => {
+      if (activeRecordIdRef.current !== startRecordId) {
+        setIsProcessingPhoto(false);
+        return;
+      }
       const img = new Image();
-      img.onload = () => {
+      img.onload = async () => {
+        if (activeRecordIdRef.current !== startRecordId) {
+          setIsProcessingPhoto(false);
+          return;
+        }
         const canvas = document.createElement("canvas");
-        const maxW = 960;
-        const scale = img.width > maxW ? maxW / img.width : 1;
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
+        const maxDim = 960;
+        const largestSide = Math.max(img.width, img.height);
+        const scale = largestSide > maxDim ? maxDim / largestSide : 1;
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
         const ctx = canvas.getContext("2d");
         if (ctx) {
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
           const compressedDataUrl = canvas.toDataURL("image/jpeg", 0.76);
-          const newPhoto: InspectionPhotoItem = {
-            id: `photo-${Date.now()}`,
+          const photoId = `photo-${Date.now()}`;
+          const saved = await saveMediaItem(`photo:${startRecordId}:${photoId}`, {
+            kind: "photo",
+            recordId: startRecordId,
             dataUrl: compressedDataUrl,
+          });
+          if (activeRecordIdRef.current !== startRecordId) {
+            if (saved.saved && saved.storageKey) {
+              deleteMediaItem(saved.storageKey).catch(() => {});
+            }
+            setIsProcessingPhoto(false);
+            return;
+          }
+          if (saved.saved && saved.storageKey) {
+            pendingNewMediaIdsRef.current.add(saved.storageKey);
+          }
+          const newPhoto: InspectionPhotoItem = {
+            id: photoId,
+            dataUrl: compressedDataUrl,
+            mediaStorageKey: saved.saved ? saved.storageKey : undefined,
+            sizeBytes: saved.sizeBytes,
             caption:
-              photoCaptionInput.trim() ||
-              `${record.esasNo} - ${record.neighborhood} Saha Fotoğrafı`,
+              captionSnapshot ||
+              `${esasSnapshot} - ${neighSnapshot} Saha Fotoğrafı`,
             takenAt: new Date().toLocaleString("tr-TR"),
             includeInReport: true,
           };
@@ -299,22 +444,134 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
         }
         setIsProcessingPhoto(false);
       };
-      img.onerror = () => setIsProcessingPhoto(false);
+      img.onerror = () => {
+        if (activeRecordIdRef.current === startRecordId) {
+          setMicError(
+            "Fotoğraf dosyası işlenemedi. Lütfen JPEG/PNG formatında geçerli bir görsel seçiniz."
+          );
+        }
+        setIsProcessingPhoto(false);
+      };
       img.src = String(reader.result || "");
     };
-    reader.onerror = () => setIsProcessingPhoto(false);
+    reader.onerror = () => {
+      if (activeRecordIdRef.current === startRecordId) {
+        setMicError("Fotoğraf dosyası okunurken bir hata oluştu.");
+      }
+      setIsProcessingPhoto(false);
+    };
     reader.readAsDataURL(file);
     e.target.value = "";
   };
 
-  const handleSaveAllToRecord = () => {
-    stopAllRecordingStreams();
+  const handleSaveAllToRecord = async () => {
+    stopAllRecordingStreams(true);
+    let workingVoiceNotes = [...voiceNotes];
+    let finalHistoryLog = [...historyLog];
+    const unsavedText = liveTranscript.trim();
+    if (unsavedText || recordedAudioDataUrl) {
+      const noteId = `vnote-${Date.now()}`;
+      let storageKey: string | undefined;
+      let sizeBytes: number | undefined;
+      if (recordedAudioDataUrl) {
+        const saved = await saveMediaItem(`audio:${record.id}:${noteId}`, {
+          kind: "audio",
+          recordId: record.id,
+          dataUrl: recordedAudioDataUrl,
+        });
+        if (saved.saved && saved.storageKey) {
+          storageKey = saved.storageKey;
+          sizeBytes = saved.sizeBytes;
+          pendingNewMediaIdsRef.current.add(saved.storageKey);
+        }
+      }
+      const pendingEntry: InspectionVoiceNote = {
+        id: noteId,
+        transcript:
+          unsavedText || `Sesli saha kaydı (${recordingSec || 1} sn)`,
+        audioDataUrl: recordedAudioDataUrl,
+        audioStorageKey: storageKey,
+        sizeBytes,
+        durationSec: recordingSec || undefined,
+        createdAt: new Date().toLocaleString("tr-TR"),
+        author: authorLabel,
+      };
+      workingVoiceNotes = [pendingEntry, ...workingVoiceNotes];
+      finalHistoryLog = [
+        {
+          id: `hist-${Date.now()}`,
+          timestamp: new Date().toLocaleString("tr-TR"),
+          action: `Sesli saha notu eklendi: "${pendingEntry.transcript.slice(0, 60)}"`,
+          actor: authorLabel,
+        },
+        ...finalHistoryLog,
+      ];
+    }
+
+    // IndexedDB'ye yazılmış medya öğelerinin inline Base64 gövdelerini temizle (localStorage ~5 MB korunur)
+    const finalPhotos = await Promise.all(
+      photos.map(async (ph) => {
+        if (ph.mediaStorageKey) {
+          return { ...ph, dataUrl: "" };
+        }
+        if (ph.dataUrl) {
+          const saved = await saveMediaItem(`photo:${record.id}:${ph.id}`, {
+            kind: "photo",
+            recordId: record.id,
+            dataUrl: ph.dataUrl,
+          });
+          if (saved.saved && saved.storageKey) {
+            return {
+              ...ph,
+              dataUrl: "",
+              mediaStorageKey: saved.storageKey,
+              sizeBytes: ph.sizeBytes ?? saved.sizeBytes,
+            };
+          }
+        }
+        return ph;
+      })
+    );
+
+    const finalVoiceNotes = await Promise.all(
+      workingVoiceNotes.map(async (vn) => {
+        if (vn.audioStorageKey) {
+          return { ...vn, audioDataUrl: undefined };
+        }
+        if (vn.audioDataUrl) {
+          const saved = await saveMediaItem(`audio:${record.id}:${vn.id}`, {
+            kind: "audio",
+            recordId: record.id,
+            dataUrl: vn.audioDataUrl,
+          });
+          if (saved.saved && saved.storageKey) {
+            return {
+              ...vn,
+              audioDataUrl: undefined,
+              audioStorageKey: saved.storageKey,
+              sizeBytes: vn.sizeBytes ?? saved.sizeBytes,
+            };
+          }
+        }
+        return vn;
+      })
+    );
+
+    // Oturum içinde silinmesine karar verilen eski IDB öğelerini temizle
+    const deletedIds = Array.from(pendingDeletedMediaIdsRef.current);
+    pendingDeletedMediaIdsRef.current.clear();
+    for (const delKey of deletedIds) {
+      deleteMediaItem(delKey).catch(() => {});
+    }
+    pendingNewMediaIdsRef.current.clear();
+
     const updated: InspectionRecord = {
       ...record,
       notes: generalNotes.trim(),
-      voiceNotes,
-      photos,
-      historyLog,
+      voiceNotes: finalVoiceNotes,
+      photos: finalPhotos,
+      historyLog: finalHistoryLog,
+      updatedAt: new Date().toISOString(),
     };
     onSaveUpdatedRecord(updated);
     onClose();
@@ -339,10 +596,7 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => {
-              stopAllRecordingStreams();
-              onClose();
-            }}
+            onClick={handleCloseCancel}
             className="rounded-lg p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
           >
             <X className="h-5 w-5" />
@@ -563,6 +817,11 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
                 <div className="text-xs font-bold text-slate-900">
                   Kameradan veya Galeriden Saha Fotoğrafı Ekle
                 </div>
+                {micError && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    {micError}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 items-end">
                   <div className="sm:col-span-7">
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
@@ -677,11 +936,16 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
                           </label>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              if (ph.mediaStorageKey) {
+                                pendingDeletedMediaIdsRef.current.add(
+                                  ph.mediaStorageKey
+                                );
+                              }
                               setPhotos((prev) =>
                                 prev.filter((p) => p.id !== ph.id)
-                              )
-                            }
+                              );
+                            }}
                             className="text-xs font-semibold text-rose-600 hover:underline"
                           >
                             Sil
@@ -744,17 +1008,21 @@ export const FieldMediaNotesModal: React.FC<FieldMediaNotesModalProps> = ({
         </div>
 
         {/* Alt Aksiyon Çubuğu */}
-        <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5 shrink-0">
-          <span className="text-[11px] text-slate-500">
-            {voiceNotes.length} Sesli Not · {photos.length} Fotoğraf
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+            <span>
+              {voiceNotes.length} Sesli Not · {photos.length} Fotoğraf
+            </span>
+            <span className="rounded bg-blue-50 border border-blue-200 px-2 py-0.5 text-[10px] font-semibold text-blue-800">
+              {isIdbReady
+                ? "IndexedDB yerel depolama aktif (GitHub 1 MB JSON hafif kalır)"
+                : "Tarayıcı yerel depolama modu"}
+            </span>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                stopAllRecordingStreams();
-                onClose();
-              }}
+              onClick={handleCloseCancel}
               className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
             >
               Vazgeç

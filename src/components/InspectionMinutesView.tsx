@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   FileText,
   Users,
@@ -41,6 +41,7 @@ import {
   MinutesGenerationOptions,
   STAFF_DEFAULT_SICIL_MAP,
 } from "../services/wordMinutesService";
+import { hydrateRecordsMedia } from "../services/mediaStorageService";
 
 function getExpertOrderRank(title: string): number {
   const lower = title.toLocaleLowerCase("tr-TR");
@@ -53,18 +54,22 @@ function getExpertOrderRank(title: string): number {
 interface InspectionMinutesViewProps {
   inspections: InspectionRecord[];
   registeredExperts: RegisteredExpert[];
+  staffSicils?: Record<string, string>;
   initialSubTab?: "zapt" | "bilirkisiler";
   preselectedRecordId?: string | null;
   onSaveRegisteredExperts: (nextExperts: RegisteredExpert[]) => void;
+  onSaveStaffSicils?: (nextSicils: Record<string, string>) => void;
   onUpdateInspectionsBatch: (updatedRecords: InspectionRecord[]) => void;
 }
 
 export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
   inspections,
   registeredExperts,
+  staffSicils,
   initialSubTab = "zapt",
   preselectedRecordId,
   onSaveRegisteredExperts,
+  onSaveStaffSicils,
   onUpdateInspectionsBatch,
 }) => {
   const [subTab, setSubTab] = useState<"zapt" | "bilirkisiler">(initialSubTab);
@@ -83,9 +88,9 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
     return [...inspections]
       .filter((r) => r.status !== "iptal_edildi")
       .sort((a, b) => {
-        const d = a.date.localeCompare(b.date);
+        const d = (a.date || "").localeCompare(b.date || "");
         if (d !== 0) return d;
-        return a.time.localeCompare(b.time);
+        return (a.time || "").localeCompare(b.time || "");
       });
   }, [inspections]);
 
@@ -115,12 +120,37 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
 
   // Çoklu seçilen keşif ID'leri ve şu an önizlenen aktif keşif ID'si
   const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>(() => {
-    if (preselectedRecordId) return [preselectedRecordId];
+    if (
+      preselectedRecordId &&
+      sortedInspections.some((r) => r.id === preselectedRecordId)
+    ) {
+      return [preselectedRecordId];
+    }
     return sortedInspections[0] ? [sortedInspections[0].id] : [];
   });
   const [activeRecordId, setActiveRecordId] = useState<string | null>(() => {
-    return preselectedRecordId || sortedInspections[0]?.id || null;
+    if (
+      preselectedRecordId &&
+      sortedInspections.some((r) => r.id === preselectedRecordId)
+    ) {
+      return preselectedRecordId;
+    }
+    return sortedInspections[0]?.id || null;
   });
+
+  // Silinen veya iptal edilen kayıtları selectedRecordIds içinden otomatik temizle
+  useEffect(() => {
+    const validSet = new Set(sortedInspections.map((r) => r.id));
+    setSelectedRecordIds((prev) => {
+      const next = prev.filter((id) => validSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [sortedInspections]);
+
+  const validSelectedRecordIds = useMemo(() => {
+    const validSet = new Set(sortedInspections.map((r) => r.id));
+    return selectedRecordIds.filter((id) => validSet.has(id));
+  }, [sortedInspections, selectedRecordIds]);
 
   useEffect(() => {
     if (preselectedRecordId) {
@@ -148,22 +178,38 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
   const [judgeName, setJudgeName] = useState<string>(
     COURT_JUDGE_PRESETS[0] || "Kadir SAĞLAM"
   );
-  const [judgeSicilNo, setJudgeSicilNo] = useState<string>("267550");
+  const [judgeSicilNo, setJudgeSicilNo] = useState<string>(
+    staffSicils?.[COURT_JUDGE_PRESETS[0] || "Kadir SAĞLAM"] ||
+      STAFF_DEFAULT_SICIL_MAP[COURT_JUDGE_PRESETS[0] || "Kadir SAĞLAM"] ||
+      ""
+  );
   const [clerkName, setClerkName] = useState<string>(
     COURT_CLERK_PRESETS[0] || "Mehmet AKIN"
   );
-  const [clerkSicilNo, setClerkSicilNo] = useState<string>("186472");
+  const [clerkSicilNo, setClerkSicilNo] = useState<string>(
+    staffSicils?.[COURT_CLERK_PRESETS[0] || "Mehmet AKIN"] ||
+      STAFF_DEFAULT_SICIL_MAP[COURT_CLERK_PRESETS[0] || "Mehmet AKIN"] ||
+      ""
+  );
   const [bailiffName, setBailiffName] = useState<string>(
     COURT_BAILIFF_PRESETS[0] || "Ebru YILMAZ"
   );
-  const [bailiffSicilNo, setBailiffSicilNo] = useState<string>("231993");
+  const [bailiffSicilNo, setBailiffSicilNo] = useState<string>(
+    staffSicils?.[COURT_BAILIFF_PRESETS[0] || "Ebru YILMAZ"] ||
+      STAFF_DEFAULT_SICIL_MAP[COURT_BAILIFF_PRESETS[0] || "Ebru YILMAZ"] ||
+      ""
+  );
 
   // Şablondaki ek değişkenler (Keşif Aracı, Yoklama Metni, Şoför Ücreti)
+  const DEFAULT_VEHICLE_PLATE_TEXT =
+    "ATGV’ye ait 06CUD608 plaka sayılı keşif aracı vasıtasıyla";
+  const DEFAULT_ATTENDING_PARTIES_TEXT =
+    "Keşif mahalinde yapılan yoklamada davacı vekili XXXXXX hazır bulunduğu görüldü. Açık keşfe devam olundu.";
   const [vehiclePlateText, setVehiclePlateText] = useState<string>(
-    "ATGV’ye ait 06CUD608 plaka sayılı keşif aracı vasıtasıyla"
+    DEFAULT_VEHICLE_PLATE_TEXT
   );
   const [attendingPartiesText, setAttendingPartiesText] = useState<string>(
-    "Keşif mahalinde yapılan yoklamada davacı vekili XXXXXX hazır bulunduğu görüldü. Açık keşfe devam olundu."
+    DEFAULT_ATTENDING_PARTIES_TEXT
   );
   const [driverFeeText, setDriverFeeText] = useState<string>("2.500,00 TL");
 
@@ -171,15 +217,46 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
   const [isManualTextMode, setIsManualTextMode] = useState<boolean>(false);
   const [manualBodyText, setManualBodyText] = useState<string>("");
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const registeredExpertsRef = useRef<RegisteredExpert[]>(registeredExperts);
+
+  useEffect(() => {
+    registeredExpertsRef.current = registeredExperts;
+  }, [registeredExperts]);
+
+  // Kayıtlı bilirkişi rehberinden silinen bir ID varsa seçili listesinden sadece onu düş
+  useEffect(() => {
+    const validIds = new Set(registeredExperts.map((e) => e.id));
+    setSelectedExpertIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [registeredExperts]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = (msg: string) => {
     setFeedbackBanner(msg);
-    setTimeout(() => setFeedbackBanner(null), 4500);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setFeedbackBanner(null);
+      toastTimerRef.current = null;
+    }, 4500);
   };
 
   // Aktif dosya değiştiğinde o dosyada kayıtlı personel ve bilirkişileri yükle
+  // (registeredExperts bağımlılıktan çıkarıldı: bilirkişi ekleme/düzenleme taslak düzenlemeleri sıfırlamasın)
   useEffect(() => {
     if (!activeRecord) return;
+    const currentExperts = registeredExpertsRef.current;
     const nextJudge =
       activeRecord.judgeName?.trim() || COURT_JUDGE_PRESETS[0] || "Kadir SAĞLAM";
     const nextClerk =
@@ -192,30 +269,33 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
     setJudgeName(nextJudge);
     setJudgeSicilNo(
       activeRecord.judgeSicilNo?.trim() ||
+        staffSicils?.[nextJudge] ||
         STAFF_DEFAULT_SICIL_MAP[nextJudge] ||
-        "267550"
+        ""
     );
     setClerkName(nextClerk);
     setClerkSicilNo(
       activeRecord.clerkSicilNo?.trim() ||
+        staffSicils?.[nextClerk] ||
         STAFF_DEFAULT_SICIL_MAP[nextClerk] ||
         ""
     );
     setBailiffName(nextBailiff);
     setBailiffSicilNo(
       activeRecord.bailiffSicilNo?.trim() ||
+        staffSicils?.[nextBailiff] ||
         STAFF_DEFAULT_SICIL_MAP[nextBailiff] ||
-        "231993"
+        ""
     );
 
-    if (
-      activeRecord.assignedExpertIds &&
-      activeRecord.assignedExpertIds.length > 0
-    ) {
-      setSelectedExpertIds(activeRecord.assignedExpertIds);
-    } else if (activeRecord.experts && registeredExperts.length > 0) {
+    if (Array.isArray(activeRecord.assignedExpertIds)) {
+      const validIds = new Set(currentExperts.map((re) => re.id));
+      setSelectedExpertIds(
+        activeRecord.assignedExpertIds.filter((id) => validIds.has(id))
+      );
+    } else if (activeRecord.experts && currentExperts.length > 0) {
       const recExpLower = activeRecord.experts.toLocaleLowerCase("tr-TR");
-      const matched = registeredExperts
+      const matched = currentExperts
         .filter(
           (re) =>
             recExpLower.includes(re.fullName.toLocaleLowerCase("tr-TR")) ||
@@ -236,11 +316,11 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
       if (matched.length > 0) {
         setSelectedExpertIds(matched);
       } else {
-        setSelectedExpertIds(registeredExperts.map((re) => re.id));
+        setSelectedExpertIds(currentExperts.map((re) => re.id));
       }
     } else {
-      // Varsayılan olarak kayıtlı şablon bilirkişilerini (Kenan YILDIZ, Serhan TURAN, Barış KIRCA) seç
-      setSelectedExpertIds(registeredExperts.map((re) => re.id));
+      // İlk kez açılan ve atanmış bilirkişisi olmayan dosyada kayıtlı şablon bilirkişilerini seç
+      setSelectedExpertIds(currentExperts.map((re) => re.id));
     }
 
     if (activeRecord.customMinutesText) {
@@ -250,7 +330,9 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
       setIsManualTextMode(false);
       setManualBodyText("");
     }
-  }, [activeRecord?.id, registeredExperts]);
+    // Dosya değiştirildiğinde önceki dosyanın yoklama bilgisini bir sonrakine taşıma
+    setAttendingPartiesText(DEFAULT_ATTENDING_PARTIES_TEXT);
+  }, [activeRecord?.id]);
 
   const activeSelectedExperts = useMemo(() => {
     return registeredExperts.filter((e) => selectedExpertIds.includes(e.id));
@@ -272,7 +354,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
       clerkSicilNo,
       bailiffName,
       bailiffSicilNo,
-      selectedExperts: activeSelectedExperts,
+      selectedExperts: orderedActiveExperts,
       vehiclePlateText,
       attendingPartiesText,
       driverFeeTl: driverFeeText,
@@ -285,7 +367,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
     clerkSicilNo,
     bailiffName,
     bailiffSicilNo,
-    activeSelectedExperts,
+    orderedActiveExperts,
     vehiclePlateText,
     attendingPartiesText,
     driverFeeText,
@@ -297,21 +379,42 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
   }, [activeRecord]);
 
   // Aktif dosyaya veya seçili tüm dosyalara personel ve bilirkişi seçimini kaydet
-  const handleSaveStaffAndExpertsToRecord = (applyToAllSelected: boolean) => {
+  const handleSaveStaffAndExpertsToRecord = (
+    applyToAllSelected: boolean,
+    silent = false
+  ) => {
     if (!activeRecord) return;
     const targetIds = applyToAllSelected
-      ? selectedRecordIds.length > 0
-        ? selectedRecordIds
+      ? validSelectedRecordIds.length > 0
+        ? validSelectedRecordIds
         : [activeRecord.id]
       : [activeRecord.id];
 
     const expertSummaryStr =
-      activeSelectedExperts.length > 0
-        ? activeSelectedExperts
+      orderedActiveExperts.length > 0
+        ? orderedActiveExperts
             .map((e) => `${e.title} ${e.fullName}`)
             .join(" + ")
-        : undefined;
+        : "";
 
+    const nextSicilMap: Record<string, string> = { ...(staffSicils || {}) };
+    let sicilsChanged = false;
+    const recordSicilPair = (name: string, sicil: string) => {
+      const cleanName = name.trim();
+      const cleanSicil = sicil.trim();
+      if (cleanName && cleanSicil && nextSicilMap[cleanName] !== cleanSicil) {
+        nextSicilMap[cleanName] = cleanSicil;
+        sicilsChanged = true;
+      }
+    };
+    recordSicilPair(judgeName, judgeSicilNo);
+    recordSicilPair(clerkName, clerkSicilNo);
+    recordSicilPair(bailiffName, bailiffSicilNo);
+    if (sicilsChanged && onSaveStaffSicils) {
+      onSaveStaffSicils(nextSicilMap);
+    }
+
+    const nowIso = new Date().toISOString();
     const updated = inspections.map((rec) => {
       if (!targetIds.includes(rec.id)) return rec;
       return {
@@ -323,36 +426,43 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
         bailiffName: bailiffName.trim() || undefined,
         bailiffSicilNo: bailiffSicilNo.trim() || undefined,
         assignedExpertIds: [...selectedExpertIds],
-        experts: expertSummaryStr || rec.experts,
+        experts: expertSummaryStr,
         customMinutesText:
-          rec.id === activeRecord.id && isManualTextMode
-            ? manualBodyText
+          rec.id === activeRecord.id
+            ? isManualTextMode
+              ? manualBodyText
+              : undefined
             : rec.customMinutesText,
+        minutesPreparedAt: nowIso,
+        updatedAt: nowIso,
       };
     });
 
     onUpdateInspectionsBatch(updated);
-    showToast(
-      applyToAllSelected
-        ? `✓ Seçili ${targetIds.length} keşif dosyasına Hakim (${judgeName}), Katip (${clerkName}), Mübaşir (${bailiffName}) ve seçili bilirkişiler kaydedildi.`
-        : `✓ ${activeRecord.esasNo} sayılı dosyaya personel ve bilirkişi bilgileri kaydedildi.`
-    );
+    if (!silent) {
+      showToast(
+        applyToAllSelected
+          ? `✓ Seçili ${targetIds.length} keşif dosyasına Hakim (${judgeName}), Katip (${clerkName}), Mübaşir (${bailiffName}) ve seçili bilirkişiler kaydedildi.`
+          : `✓ ${activeRecord.esasNo} sayılı dosyaya personel ve bilirkişi bilgileri kaydedildi.`
+      );
+    }
   };
 
   // Tekil (Aktif) Dosyayı Word (.doc) Olarak İndir
-  const handleDownloadActiveWord = () => {
+  const handleDownloadActiveWord = async () => {
     if (!activeRecord) return;
-    handleSaveStaffAndExpertsToRecord(false);
+    handleSaveStaffAndExpertsToRecord(false, true);
+    const [hydratedActive] = await hydrateRecordsMedia([activeRecord]);
     const fileName = downloadWordMinutesDocument([
       {
-        record: activeRecord,
+        record: hydratedActive || activeRecord,
         judgeName,
         judgeSicilNo,
         clerkName,
         clerkSicilNo,
         bailiffName,
         bailiffSicilNo,
-        selectedExperts: activeSelectedExperts,
+        selectedExperts: orderedActiveExperts,
         vehiclePlateText,
         attendingPartiesText,
         driverFeeTl: driverFeeText,
@@ -367,9 +477,9 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
   };
 
   // Seçili Tüm Keşifleri Tek Word Belgesinde (Sayfa Numaralı & Her Dosyaya Özel Alt Bilgili) İndir
-  const handleDownloadSelectedBatchWord = (separateFiles: boolean = false) => {
+  const handleDownloadSelectedBatchWord = async (separateFiles: boolean = false) => {
     const targetRecords = sortedInspections.filter((r) =>
-      selectedRecordIds.includes(r.id)
+      validSelectedRecordIds.includes(r.id)
     );
     const listToExport =
       targetRecords.length > 0
@@ -380,13 +490,23 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
 
     if (listToExport.length === 0) return;
 
-    const optionsList: MinutesGenerationOptions[] = listToExport.map((rec) => {
+    // Aktif kayıt toplu indirmede yer alıyorsa yapılan düzenlemeleri önce kaydet
+    if (activeRecord && listToExport.some((r) => r.id === activeRecord.id)) {
+      handleSaveStaffAndExpertsToRecord(false, true);
+    }
+
+    const hydratedList = await hydrateRecordsMedia(listToExport);
+
+    const optionsList: MinutesGenerationOptions[] = hydratedList.map((rec) => {
       const isCurrentActive = rec.id === activeRecord?.id;
-      const recExperts = isCurrentActive
-        ? activeSelectedExperts
-        : rec.assignedExpertIds && rec.assignedExpertIds.length > 0
+      const recExpertsRaw = isCurrentActive
+        ? orderedActiveExperts
+        : Array.isArray(rec.assignedExpertIds)
         ? registeredExperts.filter((e) => rec.assignedExpertIds!.includes(e.id))
-        : activeSelectedExperts;
+        : orderedActiveExperts;
+      const recExperts = [...recExpertsRaw].sort(
+        (a, b) => getExpertOrderRank(a.title) - getExpertOrderRank(b.title)
+      );
 
       const resolvedJudge = isCurrentActive
         ? judgeName
@@ -404,39 +524,44 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
         judgeSicilNo: isCurrentActive
           ? judgeSicilNo
           : rec.judgeSicilNo?.trim() ||
+            staffSicils?.[resolvedJudge] ||
             STAFF_DEFAULT_SICIL_MAP[resolvedJudge] ||
-            judgeSicilNo,
+            "",
         clerkName: resolvedClerk,
         clerkSicilNo: isCurrentActive
           ? clerkSicilNo
           : rec.clerkSicilNo?.trim() ||
+            staffSicils?.[resolvedClerk] ||
             STAFF_DEFAULT_SICIL_MAP[resolvedClerk] ||
-            clerkSicilNo,
+            "",
         bailiffName: resolvedBailiff,
         bailiffSicilNo: isCurrentActive
           ? bailiffSicilNo
           : rec.bailiffSicilNo?.trim() ||
+            staffSicils?.[resolvedBailiff] ||
             STAFF_DEFAULT_SICIL_MAP[resolvedBailiff] ||
-            bailiffSicilNo,
+            "",
         selectedExperts: recExperts,
         vehiclePlateText,
-        attendingPartiesText,
+        // Aktif dosyanın özel yoklama metnini diğer dosyalara bulaştırma
+        attendingPartiesText: isCurrentActive
+          ? attendingPartiesText
+          : DEFAULT_ATTENDING_PARTIES_TEXT,
         driverFeeTl: driverFeeText,
-        customBodyOverride:
-          isCurrentActive && isManualTextMode
+        customBodyOverride: isCurrentActive
+          ? isManualTextMode
             ? manualBodyText
-            : rec.customMinutesText,
+            : undefined
+          : rec.customMinutesText,
       };
     });
 
     if (separateFiles) {
-      optionsList.forEach((opt, i) => {
-        setTimeout(() => {
-          downloadWordMinutesDocument([opt]);
-        }, i * 250);
+      optionsList.forEach((opt) => {
+        downloadWordMinutesDocument([opt]);
       });
       showToast(
-        `🗂️ Seçili ${optionsList.length} keşif dosyası ayrı ayrı Word (.doc) belgesi olarak indiriliyor.`
+        `🗂️ Seçili ${optionsList.length} keşif dosyası ayrı ayrı Word (.doc) belgesi olarak indirildi.`
       );
     } else {
       const fileName = downloadWordMinutesDocument(optionsList);
@@ -483,7 +608,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
     onSaveRegisteredExperts(merged);
     setSelectedExpertIds(merged.map((e) => e.id));
     showToast(
-      "✓ Şablondaki mahkeme bilirkişileri (Kenan YILDIZ, Serhan TURAN, Barış KIRCA) listeye yüklendi."
+      "✓ Anonim şablon bilirkişi rolleri (Fen, Ziraat, İnşaat) listeye yüklendi. Gerçek bilgileri düzenleyebilirsiniz."
     );
   };
 
@@ -498,6 +623,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
         expFullName.trim(),
         expSicilNo.trim()
       );
+    const nowIso = new Date().toISOString();
 
     if (editingExpertId) {
       const updated = registeredExperts.map((item) =>
@@ -508,6 +634,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
               fullName: expFullName.trim(),
               sicilNo: expSicilNo.trim(),
               description: finalDesc,
+              updatedAt: nowIso,
             }
           : item
       );
@@ -522,7 +649,8 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
         fullName: expFullName.trim(),
         sicilNo: expSicilNo.trim(),
         description: finalDesc,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
       const updated = [...registeredExperts, newExpert];
       onSaveRegisteredExperts(updated);
@@ -580,50 +708,39 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
     : "05/11/2026";
   const previewJudgeSicil =
     judgeSicilNo.trim() ||
+    staffSicils?.[judgeName.trim()] ||
     STAFF_DEFAULT_SICIL_MAP[judgeName.trim()] ||
-    "267550";
+    "";
   const previewClerkSicil =
     clerkSicilNo.trim() ||
+    staffSicils?.[clerkName.trim()] ||
     STAFF_DEFAULT_SICIL_MAP[clerkName.trim()] ||
-    "186472";
+    "";
   const previewBailiffSicil =
     bailiffSicilNo.trim() ||
+    staffSicils?.[bailiffName.trim()] ||
     STAFF_DEFAULT_SICIL_MAP[bailiffName.trim()] ||
-    "231993";
+    "";
 
   const previewExpertTitlesSentence = formatExpertTitlesInlinePhrase(
-    activeSelectedExperts,
+    orderedActiveExperts,
     activeRecord?.experts
   );
 
-  // Alt İmza Tablosu 2. Satırı (Ziraat Bilirkişisi | Fen Bilirkişisi | İnşaat Bilirkişisi)
-  const signatureRowExperts = useMemo(() => {
-    if (activeSelectedExperts.length === 0) {
-      return ["Ziraat Bilirkişisi", "Fen Bilirkişisi", "İnşaat Bilirkişisi"];
+  // Alt İmza Tablosu Bilirkişi Satırları (3 sütunlu satırlara bölünür; 3'ten fazla bilirkişi seçildiğinde hiçbir bilirkişi kesilmez)
+  const signatureRowChunks = useMemo(() => {
+    if (orderedActiveExperts.length === 0) {
+      return [["....................", "....................", "...................."]];
     }
-    const ziraat = activeSelectedExperts.find((e) =>
-      e.title.toLocaleLowerCase("tr-TR").includes("ziraat")
-    );
-    const fen = activeSelectedExperts.find((e) =>
-      e.title.toLocaleLowerCase("tr-TR").includes("fen")
-    );
-    const insaat = activeSelectedExperts.find((e) =>
-      e.title.toLocaleLowerCase("tr-TR").includes("inşaat")
-    );
-    const ordered: string[] = [];
-    if (ziraat) ordered.push(ziraat.title);
-    if (fen) ordered.push(fen.title);
-    if (insaat) ordered.push(insaat.title);
-    for (const exp of activeSelectedExperts) {
-      if (!ordered.includes(exp.title)) {
-        ordered.push(exp.title);
-      }
+    const ordered = orderedActiveExperts.map((e) => e.title);
+    const chunks: string[][] = [];
+    for (let i = 0; i < ordered.length; i += 3) {
+      const row = ordered.slice(i, i + 3);
+      while (row.length < 3) row.push("");
+      chunks.push(row);
     }
-    while (ordered.length < 3) {
-      ordered.push("");
-    }
-    return ordered.slice(0, 3);
-  }, [activeSelectedExperts]);
+    return chunks;
+  }, [orderedActiveExperts]);
 
   return (
     <div className="space-y-4">
@@ -732,7 +849,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                   onChange={(e) => {
                     const nextTitle = e.target.value;
                     setExpTitle(nextTitle);
-                    if (nextTitle !== "__custom__") {
+                    if (nextTitle !== "__custom__" && !(editingExpertId && expDescription.trim())) {
                       setExpDescription(
                         buildDefaultExpertDescription(
                           nextTitle,
@@ -776,7 +893,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     required
                     value={expFullName}
                     onChange={(e) => setExpFullName(e.target.value)}
-                    placeholder="Örn: Kenan YILDIZ"
+                    placeholder="Örn: Ahmet YILMAZ"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 focus:border-purple-600 focus:outline-none"
                   />
                 </div>
@@ -789,7 +906,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     type="text"
                     value={expSicilNo}
                     onChange={(e) => setExpSicilNo(e.target.value)}
-                    placeholder="Örn: 16294 veya T.C. No"
+                    placeholder="Örn: Sicil No veya T.C. No"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-mono font-bold text-slate-900 focus:border-purple-600 focus:outline-none"
                   />
                 </div>
@@ -822,7 +939,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                   required
                   value={expDescription}
                   onChange={(e) => setExpDescription(e.target.value)}
-                  placeholder="Örn: Fen Bilirkişisi Kenan YILDIZ: 16294 Sicil Numaralı, 56698381242 T.C. Kimlik numaralı... Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı."
+                  placeholder="Örn: Fen Bilirkişisi Ahmet YILMAZ: .......... Sicil Numaralı, .................... T.C. Kimlik numaralı... Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı."
                   className="w-full rounded-lg border border-slate-300 p-3 text-xs leading-relaxed text-slate-900 focus:border-purple-600 focus:outline-none"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
@@ -894,7 +1011,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                   Henüz kayıtlı bilirkişi eklenmedi
                 </div>
                 <p className="text-xs text-slate-500 max-w-md mx-auto">
-                  Sol taraftaki formdan yeni bilirkişi ekleyebilir veya örnek keşif zaptındaki varsayılan bilirkişileri (Kenan YILDIZ, Serhan TURAN, Barış KIRCA) tek tıkla yükleyebilirsiniz.
+                  Sol taraftaki formdan yeni bilirkişi ekleyebilir veya anonim şablon bilirkişi rollerini (Fen, Ziraat, İnşaat) tek tıkla yükleyip düzenleyebilirsiniz.
                 </p>
                 <button
                   type="button"
@@ -902,7 +1019,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-4 py-2 text-xs font-bold text-white hover:bg-purple-700"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>Örnek Şablondaki 3 Bilirkişiyi Otomatik Yükle</span>
+                  <span>Anonim 3 Şablon Bilirkişi Rolünü Yükle</span>
                 </button>
               </div>
             ) : (
@@ -997,7 +1114,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                 <div className="flex items-center gap-1.5">
                   <CalendarIcon className="h-4 w-4 text-purple-600" />
                   <h2 className="text-xs sm:text-sm font-bold text-slate-900">
-                    1. Zaptı Hazırlanacak Keşifleri Seçin ({selectedRecordIds.length} Seçili)
+                    1. Zaptı Hazırlanacak Keşifleri Seçin ({validSelectedRecordIds.length} Seçili)
                   </h2>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1155,9 +1272,11 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                         type="button"
                         onClick={() => {
                           setJudgeName(j);
-                          if (STAFF_DEFAULT_SICIL_MAP[j]) {
-                            setJudgeSicilNo(STAFF_DEFAULT_SICIL_MAP[j]);
-                          }
+                          setJudgeSicilNo(
+                            staffSicils?.[j] ||
+                              STAFF_DEFAULT_SICIL_MAP[j] ||
+                              ""
+                          );
                         }}
                         className={`rounded border px-2 py-0.5 text-[11px] font-bold ${
                           judgeName.trim() === j
@@ -1183,7 +1302,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     type="text"
                     value={judgeSicilNo}
                     onChange={(e) => setJudgeSicilNo(e.target.value)}
-                    placeholder="Sicil No (267550)"
+                    placeholder="Sicil No"
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono font-bold text-slate-900 focus:border-purple-600 focus:outline-none"
                   />
                 </div>
@@ -1202,7 +1321,11 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                         type="button"
                         onClick={() => {
                           setClerkName(c);
-                          setClerkSicilNo(STAFF_DEFAULT_SICIL_MAP[c] || "");
+                          setClerkSicilNo(
+                            staffSicils?.[c] ||
+                              STAFF_DEFAULT_SICIL_MAP[c] ||
+                              ""
+                          );
                         }}
                         className={`rounded border px-2 py-0.5 text-[11px] font-bold ${
                           clerkName.trim() === c
@@ -1228,7 +1351,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     type="text"
                     value={clerkSicilNo}
                     onChange={(e) => setClerkSicilNo(e.target.value)}
-                    placeholder="Sicil No (186472)"
+                    placeholder="Sicil No"
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono font-bold text-slate-900 focus:border-purple-600 focus:outline-none"
                   />
                 </div>
@@ -1247,9 +1370,11 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                         type="button"
                         onClick={() => {
                           setBailiffName(b);
-                          if (STAFF_DEFAULT_SICIL_MAP[b]) {
-                            setBailiffSicilNo(STAFF_DEFAULT_SICIL_MAP[b]);
-                          }
+                          setBailiffSicilNo(
+                            staffSicils?.[b] ||
+                              STAFF_DEFAULT_SICIL_MAP[b] ||
+                              ""
+                          );
                         }}
                         className={`rounded border px-2 py-0.5 text-[11px] font-bold ${
                           bailiffName.trim() === b
@@ -1275,7 +1400,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     type="text"
                     value={bailiffSicilNo}
                     onChange={(e) => setBailiffSicilNo(e.target.value)}
-                    placeholder="Sicil No (231993)"
+                    placeholder="Sicil No"
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono font-bold text-slate-900 focus:border-purple-600 focus:outline-none"
                   />
                 </div>
@@ -1304,7 +1429,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
               {registeredExperts.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-purple-300 bg-purple-50/50 p-4 text-center space-y-2">
                   <p className="text-xs text-purple-950 font-medium">
-                    Henüz kayıtlı bilirkişi bulunmuyor. Resmi şablondaki 3 bilirkişiyi (Kenan YILDIZ, Serhan TURAN, Barış KIRCA) yüklemek veya yeni eklemek için tıklayın:
+                    Henüz kayıtlı bilirkişi bulunmuyor. Anonim 3 şablon bilirkişi rolünü (Fen, Ziraat, İnşaat) yüklemek veya yeni eklemek için tıklayın:
                   </p>
                   <div className="flex flex-wrap justify-center gap-2">
                     <button
@@ -1313,7 +1438,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-purple-700"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>Şablondaki 3 Bilirkişiyi Yükle</span>
+                      <span>Anonim Şablonları Yükle</span>
                     </button>
                     <button
                       type="button"
@@ -1376,13 +1501,13 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                 >
                   ✓ Aktif Dosyaya Kaydet
                 </button>
-                {selectedRecordIds.length > 1 && (
+                {validSelectedRecordIds.length > 1 && (
                   <button
                     type="button"
                     onClick={() => handleSaveStaffAndExpertsToRecord(true)}
                     className="flex-1 rounded-lg bg-purple-700 px-3 py-2 text-xs font-bold text-white hover:bg-purple-800"
                   >
-                    ✓ Seçili {selectedRecordIds.length} Dosyaya Uygula
+                    ✓ Seçili {validSelectedRecordIds.length} Dosyaya Uygula
                   </button>
                 )}
               </div>
@@ -1424,7 +1549,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
 
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">
-                    G.D. 4. Madde Şoför Ücreti:
+                    G.D. 3. Madde Şoför Ücreti:
                   </label>
                   <input
                     type="text"
@@ -1468,7 +1593,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     </span>
                   </button>
 
-                  {selectedRecordIds.length > 1 && (
+                  {validSelectedRecordIds.length > 1 && (
                     <>
                       <button
                         type="button"
@@ -1477,7 +1602,7 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                       >
                         <BookOpen className="h-4 w-4" />
                         <span>
-                          Seçili {selectedRecordIds.length} Dosyayı Tek Word İndir
+                          Seçili {validSelectedRecordIds.length} Dosyayı Tek Word İndir
                         </span>
                       </button>
                       <button
@@ -1573,15 +1698,15 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                   <div>
                     <span className="inline-block w-20 font-bold">HAKİM</span>
                     <span className="font-bold">
-                      : {(judgeName || "Kadir SAĞLAM").toLocaleUpperCase("tr-TR")}{" "}
-                      {previewJudgeSicil}
+                      : {(judgeName || "Kadir SAĞLAM").toLocaleUpperCase("tr-TR")}
+                      {previewJudgeSicil ? ` ${previewJudgeSicil}` : ""}
                     </span>
                   </div>
                   <div>
                     <span className="inline-block w-20 font-bold">KATİP</span>
                     <span className="font-bold">
-                      : {(clerkName || "Mehmet AKIN").toLocaleUpperCase("tr-TR")}{" "}
-                      {previewClerkSicil}
+                      : {(clerkName || "Mehmet AKIN").toLocaleUpperCase("tr-TR")}
+                      {previewClerkSicil ? ` ${previewClerkSicil}` : ""}
                     </span>
                   </div>
                   <div>
@@ -1606,14 +1731,16 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                 ) : (
                   <div className="space-y-2 pt-2 text-justify">
                     <p className="indent-8">
-                      Belirli gün ve saatte mahkememiz hakimi{" "}
-                      {judgeName || "Kadir SAĞLAM"} ({previewJudgeSicil}), zabıt
-                      katibi {clerkName || "Mehmet AKIN"}
+                      Mahkememize ait iş bu dava dosyasında verilen keşif ara
+                      kararı uyarınca keşif yapılmasına karar verilmiş başta
+                      Hakim {judgeName || "Kadir SAĞLAM"}
+                      {previewJudgeSicil ? ` (${previewJudgeSicil})` : ""},
+                      Zabıt Katibi {clerkName || "Mehmet AKIN"}
                       {previewClerkSicil ? ` (${previewClerkSicil})` : ""},
-                      mübaşir {bailiffName || "Ebru YILMAZ"} (
-                      {previewBailiffSicil}) ve yanımızda{" "}
-                      {previewExpertTitlesSentence} olduğu halde mahkememiz
-                      önünden {vehiclePlateText} hareket edilerek keşif mahaline
+                      Mübaşir {bailiffName || "Ebru YILMAZ"}
+                      {previewBailiffSicil ? ` (${previewBailiffSicil})` : ""}{" "}
+                      ile {previewExpertTitlesSentence} refakate alınarak{" "}
+                      {vehiclePlateText} davaya konu edilen taşınmazların başına
                       gelindi.
                     </p>
                     <p className="indent-8">Açık keşfe başlandı.</p>
@@ -1644,43 +1771,57 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
 
                     <p className="indent-8">
                       Dava konusu olan taşınmazlar bilirkişiler eşliğinde ayrı
-                      ayrı gezildi. Sınırları ve yüzölçümü, üzerinde bulunan
-                      muhdesatların nelerden ibaret olduğu hususları gezilerek
-                      incelendi, fotoğrafları çekildi. Fen bilirkişisine sınırları
-                      gösterildi, diğer bilirkişilere ise taşınmazların niteliği,
-                      değeri, zirai ve inşai muhtesatların özellikleri ve değeri
-                      ile dosyadaki mevcut tüm delillere göre ayrı ayrı ayrıntılı
-                      rapor tanzim etmeleri hususu anlatıldı. Soruldu: Konuyu
-                      anladık, incelememizi yaptık, ayrı ayrı rapor tanzim edip
-                      vereceğiz dediler. Beyanları okundu. İmzaları alındı.
+                      ayrı gezildi, incelendi. Bilirkişiler ölçümlerini yaptılar,
+                      notlarını alıp incelemelerini yaptılar. Kendilerine hangi
+                      hususta rapor verecekleri anlatıldı.
+                    </p>
+                    <p className="indent-8">
+                      Bilirkişiler yukarıdaki kimlikleri ve yeminleri tahtında
+                      ayrı ayrı huzura alındı, soruldu:
+                    </p>
+                    <p>
+                      Keşif mahallini mahkeme heyeti ile birlikte gezdik,
+                      ölçümlerimizi yapıp notlarımızı aldık, tarafımıza süre
+                      verildiğinde ayrıntılı raporumuzu hazırlayıp, dosyaya
+                      ibraz edeceğiz dediler. Beyanları okundu. İmzaları alındı.
                     </p>
 
                     {/* Ara Bilirkişi İmza Satırı */}
                     <div className="py-5 text-center font-medium">
-                      {(orderedActiveExperts.length > 0
-                        ? orderedActiveExperts.map((e) => e.title)
-                        : [
-                            "Fen Bilirkişisi",
-                            "Ziraat Bilirkişisi",
-                            "İnşaat Bilirkişisi",
-                          ]
-                      ).map((t, i) => (
-                        <span key={i} className="mx-3 sm:mx-6 inline-block">
-                          {t}
+                      {orderedActiveExperts.length > 0 ? (
+                        orderedActiveExperts.map((e) => (
+                          <span key={e.id} className="mx-3 sm:mx-6 inline-block">
+                            {e.title}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="mx-3 sm:mx-6 inline-block">
+                          ....................
                         </span>
-                      ))}
+                      )}
                     </div>
 
                     {/* Keşif Heyeti Gözleminde; Taşınmaz / Parsel Listesi (Kırmızı Vurgulu) */}
                     {activeObservationGroups.map((grp, gIdx) => (
                       <div key={gIdx} className="space-y-0.5">
-                        <p className="indent-8 font-semibold text-red-800">
-                          {grp.headerLine}
-                        </p>
+                        {gIdx === 0 ? (
+                          <p className="indent-8">
+                            <strong className="text-slate-950">
+                              Keşif heyeti gözleminde;
+                            </strong>{" "}
+                            <span className="font-semibold text-red-800">
+                              {grp.headerLine}
+                            </span>
+                          </p>
+                        ) : (
+                          <p className="font-semibold text-red-800 pt-1">
+                            {grp.headerLine}
+                          </p>
+                        )}
                         {grp.parcelLines.map((line, lIdx) => (
                           <p
                             key={lIdx}
-                            className="indent-8 font-semibold text-red-800"
+                            className="font-semibold text-red-800"
                           >
                             {line}
                           </p>
@@ -1688,13 +1829,17 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                       </div>
                     ))}
 
-                    <p className="indent-8 pt-2">
-                      Davacı vekilinden soruldu: Keşif yapılan yerler dava konusu
-                      yerlerdir. Dava dilekçemizi tekrar ederiz, dedi.
+                    <p className="indent-8 pt-2 text-red-800">
+                      Davacı vekilinden soruldu: Yapılan keşfe ve bilirkişi
+                      beyanlarına karşı bir diyeceğimiz yoktur. Bilirkişi
+                      raporları dosyaya sunulduğunda ayrıca beyanda bulunacağız
+                      dedi.
                     </p>
-                    <p className="indent-8">
-                      Davalı vekilinden soruldu: Keşif yapılan yerler dava konusu
-                      yerlerdir. Cevap dilekçemizi tekrar ederiz, dedi.
+                    <p className="indent-8 text-red-800">
+                      Davalı vekilinden soruldu: Yapılan keşfe ve bilirkişi
+                      beyanlarına karşı bir diyeceğimiz yoktur. Bilirkişi
+                      raporları dosyaya sunulduğunda ayrıca beyanda bulunacağız
+                      dedi.
                     </p>
                     <p className="indent-8">
                       Keşif mahallinde yapılacak başka işlem kalmadığından açık
@@ -1702,70 +1847,79 @@ export const InspectionMinutesView: React.FC<InspectionMinutesViewProps> = ({
                     </p>
 
                     {/* G.D. Hükümleri */}
-                    <p className="indent-8 font-bold pt-1">G.D.</p>
+                    <p className="indent-8 font-bold underline pt-1">G.D.</p>
                     <p className="indent-8">
-                      1-Fen Bilirkişisine 15 gün içerisinde, Ziraat Bilirkişisine
-                      25 gün içerisinde, İnşaat Bilirkişisine 35 gün içerisinde
-                      raporlarını sunmak üzere süre verilmesine,
+                      <strong>1-</strong>Mahkeme heyetinin yolluğunun harçlar
+                      kanuna göre ödenmesine,
                     </p>
                     <p className="indent-8">
-                      2-Keşfe katılan fen bilirkişisine emek ve mesaisi karşılığı
-                      takdiren 3.500,00 TL, ziraat bilirkişisine 4.000,00 TL,
-                      inşaat bilirkişisine 4.000,00 TL ücret takdirine, raporlarını
-                      ibraz ettiklerinde sarf kararları yazılıp birleştirilerek
-                      bilirkişilere ödenmesine, (Bilirkişi sarf kararlarının UYAP
-                      üzerinden elektronik imza ile imzalanmasına, bu nedenle fiziki
-                      sarf kararı hazırlanmasına yer olmadığına),
+                      <strong>2-</strong>Bilirkişilere ayrıntılı raporunu 3 üç
+                      nüsha olarak ibraz etmeleri için fen bilirkişisi için 15
+                      gün, ziraat bilirkişisi için 25 gün ve inşaat bilirkişisi
+                      için 35 gün süre verilmesine, bilirkişilere emek ve
+                      mesaisine karşılık fen bilirkişisi için{" "}
+                      <span className="text-red-800">3.500,00 TL</span>, ziraat
+                      bilirkişisi için{" "}
+                      <span className="text-red-800">4.000,00 TL</span> ve
+                      inşaat bilirkişisi{" "}
+                      <span className="text-red-800">4.000,00 TL</span> ücret
+                      takdirine,
                     </p>
                     <p className="indent-8">
-                      3-Bilirkişi raporları dosyaya ibraz edildiğinde taraflara
-                      tebliğine,
+                      <strong>3-</strong>Araç şoförü tarafından gidiş-dönüş,
+                      bekleme ücreti olarak toplamda{" "}
+                      <span className="text-red-800">{driverFeeText}</span>&apos;lik
+                      fatura verildiği takdirde, faturanın dosyada saklanmasına,
+                      faturada geçen{" "}
+                      <span className="text-red-800">{driverFeeText}</span>’nin
+                      keşifte görev alan şoföre ödenmesine,
                     </p>
                     <p className="indent-8">
-                      4-Keşif aracını kullanan şoföre emek ve mesaisine karşılık
-                      olmak üzere {driverFeeText} ücret takdirine, suçüstü
-                      ödeneğinden karşılanmak üzere, karar kesinleştiğinde davalı
-                      taraftan tahsil edilmek üzere, şimdilik koşulsuz olarak
-                      ödenmesine,
+                      <strong>4-</strong>Sarf kararının adliyede düzenlenmesine,
                     </p>
                     <p className="indent-8">
-                      Dair, hazır olanların yüzüne karşı verilen ara karar açıkça
-                      okunup usulen anlatıldı. {previewSlashDate}
+                      Dair, iş bu zabıt keşif mahalinde tanzim edilerek hep
+                      birlikte imza altına alındı.
+                      <span className="text-red-800">{previewSlashDate}</span>
                     </p>
                   </div>
                 )}
 
-                {/* 4. ALT 3x3 KENARLIKLI İMZA TABLOSU (ŞABLONDAKİ GİBİ) */}
+                {/* 4. ALT 3x3 KENARLIKLI İMZA TABLOSU (ŞABLONDAKİ GİBİ, 3'ERLİ GRUPLAR HALİNDE TÜM BİLİRKİŞİLER) */}
                 <div className="pt-4">
                   <table className="w-full border-collapse border border-slate-900 text-xs sm:text-[13px]">
                     <tbody>
                       <tr>
                         <td className="border border-slate-900 p-2 align-top h-16 w-1/3">
-                          Hakim {previewJudgeSicil}
+                          Hakim{previewJudgeSicil ? ` ${previewJudgeSicil}` : ""}
                         </td>
                         <td className="border border-slate-900 p-2 align-top h-16 w-1/3">
-                          Zabıt Katibi {previewClerkSicil}
+                          Zabıt Katibi
+                          {previewClerkSicil ? ` ${previewClerkSicil}` : ""}
                         </td>
                         <td className="border border-slate-900 p-2 align-top h-16 w-1/3">
-                          Mübaşir {previewBailiffSicil}
+                          Mübaşir
+                          {previewBailiffSicil ? ` ${previewBailiffSicil}` : ""}
                         </td>
                       </tr>
+                      {signatureRowChunks.map((row, rIdx) => (
+                        <tr key={rIdx}>
+                          <td className="border border-slate-900 p-2 align-top h-16 font-medium text-red-800 text-center">
+                            {row[0] || "\u00A0"}
+                          </td>
+                          <td className="border border-slate-900 p-2 align-top h-16 font-medium text-red-800 text-center">
+                            {row[1] || "\u00A0"}
+                          </td>
+                          <td className="border border-slate-900 p-2 align-top h-16 font-medium text-red-800 text-center">
+                            {row[2] || "\u00A0"}
+                          </td>
+                        </tr>
+                      ))}
                       <tr>
-                        <td className="border border-slate-900 p-2 align-top h-16 font-medium text-red-800">
-                          {signatureRowExperts[0] || ""}
-                        </td>
-                        <td className="border border-slate-900 p-2 align-top h-16 font-medium text-red-800">
-                          {signatureRowExperts[1] || ""}
-                        </td>
-                        <td className="border border-slate-900 p-2 align-top h-16 font-medium text-red-800">
-                          {signatureRowExperts[2] || ""}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="border border-slate-900 p-2 align-top h-16">
+                        <td className="border border-slate-900 p-2 align-top h-16 text-center">
                           Davacı Vekili
                         </td>
-                        <td className="border border-slate-900 p-2 align-top h-16">
+                        <td className="border border-slate-900 p-2 align-top h-16 text-center">
                           Davalı Vekili
                         </td>
                         <td className="border border-slate-900 p-2 align-top h-16">

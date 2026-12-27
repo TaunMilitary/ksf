@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Calendar as CalendarIcon,
@@ -17,7 +17,9 @@ import {
   formatAdaParselLabel,
   formatAreaM2,
   formatDateTR,
+  getLocalTodayIso,
 } from "../services/geoService";
+import { STATUS_LABELS } from "../services/pdfService";
 
 interface StatisticsDashboardViewProps {
   inspections: InspectionRecord[];
@@ -108,7 +110,7 @@ function extractRecordParcelMetrics(rec: InspectionRecord): {
         bbCount++;
       }
     }
-    const areaSum = computeUniqueParcelAreaSum(rec.parcels);
+    const areaSum = computeUniqueParcelAreaSum(rec.parcels, rec.neighborhood);
     return {
       uniqueParcels: uniquePhysicalKeys.size,
       totalItems: rec.parcels.length,
@@ -178,7 +180,7 @@ function calculateBucketMetrics(
   }
 
   // Günlük güzergah (Adliye çıkış -> duraklar -> Adliye dönüş) tahmini km hesabı:
-  // Aynı günde birden fazla keşif varsa en uzak nokta gidiş-dönüş (2x maxDist) + ara durak geçişleri (diğerlerinin %35'i)
+  // Aynı günde birden fazla keşif varsa en uzak nokta gidiş-dönüş (2x maxDist) + ara durak geçişleri (diğerlerinin %45'i)
   let roundTripRouteKm = 0;
   for (const [, dayRecs] of byDateMap.entries()) {
     const dists = dayRecs
@@ -218,6 +220,10 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
   onOpenExcelModalForMonth,
   onSelectInspectionToEdit,
 }) => {
+  const localTodayIso = getLocalTodayIso();
+  const localCurrentYear = localTodayIso.slice(0, 4);
+  const localCurrentYm = localTodayIso.slice(0, 7);
+
   // Görünüm modu: Aylık İstatistik vs Günlük İstatistik
   const [granularity, setGranularity] = useState<"monthly" | "daily">("monthly");
   // Durum filtresi: Tümü | Sadece Yapılanlar | Sadece Planlananlar
@@ -229,25 +235,31 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
     "Tümü"
   );
 
-  // Aktif (iptal edilmemiş) keşif kayıtları
+  // Aktif (iptal edilmemiş ve geçerli tarihli) keşif kayıtları
   const activeRecords = useMemo(() => {
     return inspections
-      .filter((r) => r.status !== "iptal_edildi")
+      .filter(
+        (r) =>
+          r.status !== "iptal_edildi" &&
+          typeof r.date === "string" &&
+          /^\d{4}-\d{2}-\d{2}$/.test(r.date)
+      )
       .filter((r) => {
         if (districtFilter !== "Tümü" && r.district !== districtFilter) {
           return false;
         }
+        const st = r.status || "planlandi";
         if (statusScope === "yapildi") {
-          return r.status === "yapildi";
+          return st === "yapildi";
         }
         if (statusScope === "planlandi") {
-          return (r.status || "planlandi") === "planlandi";
+          return st !== "yapildi" && st !== "ertelendi" && st !== "iptal_edildi";
         }
         return true;
       })
       .sort((a, b) => {
-        const c = a.date.localeCompare(b.date);
-        return c !== 0 ? c : a.time.localeCompare(b.time);
+        const c = (a.date || "").localeCompare(b.date || "");
+        return c !== 0 ? c : (a.time || "").localeCompare(b.time || "");
       });
   }, [inspections, districtFilter, statusScope]);
 
@@ -255,16 +267,20 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
   const availableYearMonths = useMemo(() => {
     const s = new Set<string>();
     for (const r of inspections) {
-      if (r.status !== "iptal_edildi" && r.date && r.date.length >= 7) {
+      if (
+        r.status !== "iptal_edildi" &&
+        typeof r.date === "string" &&
+        /^\d{4}-\d{2}/.test(r.date)
+      ) {
         s.add(r.date.slice(0, 7));
       }
     }
     const arr = Array.from(s).sort();
     if (arr.length === 0) {
-      arr.push(new Date().toISOString().slice(0, 7));
+      arr.push(localCurrentYm);
     }
     return arr;
-  }, [inspections]);
+  }, [inspections, localCurrentYm]);
 
   // Mevcut yıllar
   const availableYears = useMemo(() => {
@@ -276,13 +292,31 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
   }, [availableYearMonths]);
 
   const [selectedYear, setSelectedYear] = useState<string>(() => {
-    return availableYears[availableYears.length - 1] || "2026";
+    return availableYears[availableYears.length - 1] || localCurrentYear;
   });
 
   const [selectedYearMonth, setSelectedYearMonth] = useState<string>(() => {
-    // En çok kaydı olan veya son ayı varsayılan seç
-    return availableYearMonths[availableYearMonths.length - 1] || "2026-11";
+    return availableYearMonths[availableYearMonths.length - 1] || localCurrentYm;
   });
+
+  useEffect(() => {
+    if (selectedYear !== "ALL" && !availableYears.includes(selectedYear)) {
+      setSelectedYear(
+        availableYears[availableYears.length - 1] || localCurrentYear
+      );
+    }
+  }, [availableYears, selectedYear, localCurrentYear]);
+
+  useEffect(() => {
+    if (
+      selectedYearMonth !== "ALL" &&
+      !availableYearMonths.includes(selectedYearMonth) &&
+      availableYearMonths.length > 0 &&
+      inspections.length > 0
+    ) {
+      setSelectedYearMonth(availableYearMonths[availableYearMonths.length - 1]);
+    }
+  }, [availableYearMonths, selectedYearMonth, inspections.length]);
 
   // Seçili bar / bucket detayı
   const [selectedBucketKey, setSelectedBucketKey] = useState<string | null>(
@@ -465,7 +499,7 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
       for (const ent of entries) {
         const cleanName = ent.name?.trim();
         if (!cleanName) continue;
-        const key = `${ent.role}__${cleanName}`;
+        const key = `${ent.role}__${cleanName.toLocaleLowerCase("tr-TR")}`;
         const cur = staffMap.get(key) || {
           role: ent.role,
           name: cleanName,
@@ -569,14 +603,32 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
             {onOpenExcelModalForMonth && (
               <button
                 type="button"
-                onClick={() =>
-                  onOpenExcelModalForMonth(
-                    selectedYearMonth !== "ALL"
-                      ? selectedYearMonth
-                      : availableYearMonths[availableYearMonths.length - 1] ||
-                          "2026-11"
-                  )
-                }
+                onClick={() => {
+                  let targetYm = localCurrentYm;
+                  if (granularity === "monthly") {
+                    if (focusedBucket?.key && /^\d{4}-\d{2}$/.test(focusedBucket.key)) {
+                      targetYm = focusedBucket.key;
+                    } else {
+                      const yearMonths =
+                        selectedYear === "ALL"
+                          ? availableYearMonths
+                          : availableYearMonths.filter((ym) =>
+                              ym.startsWith(selectedYear)
+                            );
+                      targetYm =
+                        yearMonths[yearMonths.length - 1] ||
+                        availableYearMonths[availableYearMonths.length - 1] ||
+                        localCurrentYm;
+                    }
+                  } else if (selectedYearMonth !== "ALL") {
+                    targetYm = selectedYearMonth;
+                  } else {
+                    targetYm =
+                      availableYearMonths[availableYearMonths.length - 1] ||
+                      localCurrentYm;
+                  }
+                  onOpenExcelModalForMonth(targetYm);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[#16845B] px-3.5 py-2 text-xs font-bold text-white hover:opacity-95 whitespace-nowrap shadow-xs"
               >
                 <FileSpreadsheet className="h-4 w-4" />
@@ -638,6 +690,12 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                   <option value="ALL">
                     Tüm Keşif Günleri ({activeRecords.length} Dosya)
                   </option>
+                  {selectedYearMonth !== "ALL" &&
+                    !availableYearMonths.includes(selectedYearMonth) && (
+                      <option value={selectedYearMonth}>
+                        {selectedYearMonth} (0 Dosya)
+                      </option>
+                    )}
                   {availableYearMonths.map((ym) => {
                     const [y, m] = ym.split("-");
                     const mName =
@@ -948,7 +1006,7 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                       title={`${b.label}: Toplam ${b.totalFiles} Dosya (${b.completedFiles} Yapıldı, ${b.plannedFiles} Planlandı) · ${b.uniqueParcelCount} Parsel · ${b.roundTripRouteKm} km`}
                     >
                       {/* Sütun Üstü Sayı Etiketi */}
-                      <div className="mb-1.5 text-center font-mono tabular-nums leading-tight">
+                      <div className="mb-1.5 text-center font-mono tabular-nums leading-tight shrink-0">
                         <div
                           className={`text-xs font-bold ${
                             isSelected ? "text-emerald-900" : "text-slate-800"
@@ -964,28 +1022,30 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                       </div>
 
                       {/* Yığınlı Sütun (Stacked Bar) */}
-                      <div
-                        className="w-full max-w-[44px] rounded-t-md overflow-hidden flex flex-col-reverse shadow-2xs transition-all"
-                        style={{ height: `${totalHeightPct}%` }}
-                      >
-                        {b.completedFiles > 0 && (
-                          <div
-                            style={{ height: `${completedRatio}%` }}
-                            className="w-full bg-emerald-600 transition-all"
-                          />
-                        )}
-                        {b.plannedFiles > 0 && (
-                          <div
-                            style={{ height: `${plannedRatio}%` }}
-                            className="w-full bg-blue-500 transition-all"
-                          />
-                        )}
-                        {b.postponedFiles > 0 && (
-                          <div
-                            style={{ height: `${postponedRatio}%` }}
-                            className="w-full bg-amber-500 transition-all"
-                          />
-                        )}
+                      <div className="flex-1 w-full flex items-end justify-center min-h-0">
+                        <div
+                          className="w-full max-w-[44px] rounded-t-md overflow-hidden flex flex-col-reverse shadow-2xs transition-all"
+                          style={{ height: `${totalHeightPct}%` }}
+                        >
+                          {b.completedFiles > 0 && (
+                            <div
+                              style={{ height: `${completedRatio}%` }}
+                              className="w-full bg-emerald-600 transition-all"
+                            />
+                          )}
+                          {b.plannedFiles > 0 && (
+                            <div
+                              style={{ height: `${plannedRatio}%` }}
+                              className="w-full bg-blue-500 transition-all"
+                            />
+                          )}
+                          {b.postponedFiles > 0 && (
+                            <div
+                              style={{ height: `${postponedRatio}%` }}
+                              className="w-full bg-amber-500 transition-all"
+                            />
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1046,85 +1106,91 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
             </div>
           </div>
 
-          <div className="overflow-x-auto pb-2">
-            <div
-              className="min-w-[460px]"
-              style={{
-                width:
-                  currentChartBuckets.length > 10
-                    ? `${currentChartBuckets.length * 52}px`
-                    : "100%",
-              }}
-            >
-              <div className="grid grid-flow-col auto-cols-fr gap-2 items-end h-48 pt-6 px-2 border-b border-slate-200 bg-amber-50/20 rounded-t-lg">
-                {currentChartBuckets.map((b) => {
-                  const isSelected = focusedBucket?.key === b.key;
-                  const parcelHeightPct =
-                    maxParcelsInBucket > 0
-                      ? Math.max(
-                          b.uniqueParcelCount > 0 ? 8 : 0,
-                          Math.round(
-                            (b.uniqueParcelCount / maxParcelsInBucket) * 100
+          {currentChartBuckets.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-500">
+              Seçilen filtreye uygun parsel verisi bulunamadı.
+            </div>
+          ) : (
+            <div className="overflow-x-auto pb-2">
+              <div
+                className="min-w-[460px]"
+                style={{
+                  width:
+                    currentChartBuckets.length > 10
+                      ? `${currentChartBuckets.length * 52}px`
+                      : "100%",
+                }}
+              >
+                <div className="grid grid-flow-col auto-cols-fr gap-2 items-end h-48 pt-6 px-2 border-b border-slate-200 bg-amber-50/20 rounded-t-lg">
+                  {currentChartBuckets.map((b) => {
+                    const isSelected = focusedBucket?.key === b.key;
+                    const parcelHeightPct =
+                      maxParcelsInBucket > 0
+                        ? Math.max(
+                            b.uniqueParcelCount > 0 ? 8 : 0,
+                            Math.round(
+                              (b.uniqueParcelCount / maxParcelsInBucket) * 100
+                            )
                           )
-                        )
-                      : 0;
-                  const bbHeightPct =
-                    maxParcelsInBucket > 0
-                      ? Math.max(
-                          b.independentUnitCount > 0 ? 8 : 0,
-                          Math.round(
-                            (b.independentUnitCount / maxParcelsInBucket) * 100
+                        : 0;
+                    const bbHeightPct =
+                      maxParcelsInBucket > 0
+                        ? Math.max(
+                            b.independentUnitCount > 0 ? 8 : 0,
+                            Math.round(
+                              (b.independentUnitCount / maxParcelsInBucket) * 100
+                            )
                           )
-                        )
-                      : 0;
+                        : 0;
 
-                  return (
+                    return (
+                      <div
+                        key={b.key}
+                        onClick={() => setSelectedBucketKey(b.key)}
+                        className={`flex flex-col items-center justify-end h-full cursor-pointer rounded-t-lg px-1 transition-colors ${
+                          isSelected
+                            ? "bg-amber-100/60 ring-1 ring-amber-500/40"
+                            : "hover:bg-slate-100/70"
+                        }`}
+                        title={`${b.label}: ${b.uniqueParcelCount} Parsel · ${b.independentUnitCount} Bağımsız Bölüm · Toplam Alan: ${formatAreaM2(b.totalAreaM2)} m²`}
+                      >
+                        <div className="mb-1 text-center font-mono tabular-nums text-[11px] font-bold text-amber-900 shrink-0">
+                          {b.uniqueParcelCount}P
+                          {b.independentUnitCount > 0
+                            ? `+${b.independentUnitCount}BB`
+                            : ""}
+                        </div>
+                        <div className="w-full max-w-[38px] flex-1 min-h-0 flex items-end justify-center gap-1">
+                          <div
+                            className="flex-1 bg-amber-500 rounded-t-sm transition-all"
+                            style={{ height: `${parcelHeightPct}%` }}
+                          />
+                          {b.independentUnitCount > 0 && (
+                            <div
+                              className="flex-1 bg-indigo-600 rounded-t-sm transition-all"
+                              style={{ height: `${bbHeightPct}%` }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-flow-col auto-cols-fr gap-2 pt-2 px-2">
+                  {currentChartBuckets.map((b) => (
                     <div
                       key={b.key}
                       onClick={() => setSelectedBucketKey(b.key)}
-                      className={`flex flex-col items-center justify-end h-full cursor-pointer rounded-t-lg px-1 transition-colors ${
-                        isSelected
-                          ? "bg-amber-100/60 ring-1 ring-amber-500/40"
-                          : "hover:bg-slate-100/70"
-                      }`}
-                      title={`${b.label}: ${b.uniqueParcelCount} Parsel · ${b.independentUnitCount} Bağımsız Bölüm · Toplam Alan: ${formatAreaM2(b.totalAreaM2)} m²`}
+                      className="text-center font-mono text-[10px] text-slate-600 truncate cursor-pointer"
                     >
-                      <div className="mb-1 text-center font-mono tabular-nums text-[11px] font-bold text-amber-900">
-                        {b.uniqueParcelCount}P
-                        {b.independentUnitCount > 0
-                          ? `+${b.independentUnitCount}BB`
-                          : ""}
-                      </div>
-                      <div className="w-full max-w-[38px] flex items-end justify-center gap-1 h-full">
-                        <div
-                          className="flex-1 bg-amber-500 rounded-t-sm transition-all"
-                          style={{ height: `${parcelHeightPct}%` }}
-                        />
-                        {b.independentUnitCount > 0 && (
-                          <div
-                            className="flex-1 bg-indigo-600 rounded-t-sm transition-all"
-                            style={{ height: `${bbHeightPct}%` }}
-                          />
-                        )}
-                      </div>
+                      {b.shortLabel}
                     </div>
-                  );
-                })}
-              </div>
-
-              <div className="grid grid-flow-col auto-cols-fr gap-2 pt-2 px-2">
-                {currentChartBuckets.map((b) => (
-                  <div
-                    key={b.key}
-                    onClick={() => setSelectedBucketKey(b.key)}
-                    className="text-center font-mono text-[10px] text-slate-600 truncate cursor-pointer"
-                  >
-                    {b.shortLabel}
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* GRAFİK 3: KAT EDİLEN KİLOMETRE (KM) GRAFİĞİ */}
@@ -1150,77 +1216,83 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
             </div>
           </div>
 
-          <div className="overflow-x-auto pb-2">
-            <div
-              className="min-w-[460px]"
-              style={{
-                width:
-                  currentChartBuckets.length > 10
-                    ? `${currentChartBuckets.length * 52}px`
-                    : "100%",
-              }}
-            >
-              <div className="grid grid-flow-col auto-cols-fr gap-2 items-end h-48 pt-6 px-2 border-b border-slate-200 bg-blue-50/20 rounded-t-lg">
-                {currentChartBuckets.map((b) => {
-                  const isSelected = focusedBucket?.key === b.key;
-                  const rtHeightPct =
-                    maxKmInBucket > 0
-                      ? Math.max(
-                          b.roundTripRouteKm > 0 ? 8 : 0,
-                          Math.round((b.roundTripRouteKm / maxKmInBucket) * 100)
-                        )
-                      : 0;
-                  const owHeightPct =
-                    maxKmInBucket > 0
-                      ? Math.max(
-                          b.oneWayKm > 0 ? 6 : 0,
-                          Math.round((b.oneWayKm / maxKmInBucket) * 100)
-                        )
-                      : 0;
+          {currentChartBuckets.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-500">
+              Seçilen filtreye uygun kilometre verisi bulunamadı.
+            </div>
+          ) : (
+            <div className="overflow-x-auto pb-2">
+              <div
+                className="min-w-[460px]"
+                style={{
+                  width:
+                    currentChartBuckets.length > 10
+                      ? `${currentChartBuckets.length * 52}px`
+                      : "100%",
+                }}
+              >
+                <div className="grid grid-flow-col auto-cols-fr gap-2 items-end h-48 pt-6 px-2 border-b border-slate-200 bg-blue-50/20 rounded-t-lg">
+                  {currentChartBuckets.map((b) => {
+                    const isSelected = focusedBucket?.key === b.key;
+                    const rtHeightPct =
+                      maxKmInBucket > 0
+                        ? Math.max(
+                            b.roundTripRouteKm > 0 ? 8 : 0,
+                            Math.round((b.roundTripRouteKm / maxKmInBucket) * 100)
+                          )
+                        : 0;
+                    const owHeightPct =
+                      maxKmInBucket > 0
+                        ? Math.max(
+                            b.oneWayKm > 0 ? 6 : 0,
+                            Math.round((b.oneWayKm / maxKmInBucket) * 100)
+                          )
+                        : 0;
 
-                  return (
+                    return (
+                      <div
+                        key={b.key}
+                        onClick={() => setSelectedBucketKey(b.key)}
+                        className={`flex flex-col items-center justify-end h-full cursor-pointer rounded-t-lg px-1 transition-colors ${
+                          isSelected
+                            ? "bg-blue-100/60 ring-1 ring-blue-500/40"
+                            : "hover:bg-slate-100/70"
+                        }`}
+                        title={`${b.label}: Gidiş-Dönüş ~${b.roundTripRouteKm} km · Tek Yön ${b.oneWayKm} km · Sürüş Süresi: ~${b.totalDurationMin} dk`}
+                      >
+                        <div className="mb-1 text-center font-mono tabular-nums text-[10px] font-bold text-blue-900 shrink-0">
+                          {b.roundTripRouteKm}
+                          <span className="text-[9px] font-normal">km</span>
+                        </div>
+                        <div className="w-full max-w-[38px] flex-1 min-h-0 flex items-end justify-center gap-1">
+                          <div
+                            className="flex-1 bg-blue-600 rounded-t-sm transition-all"
+                            style={{ height: `${rtHeightPct}%` }}
+                          />
+                          <div
+                            className="flex-1 bg-cyan-400 rounded-t-sm transition-all"
+                            style={{ height: `${owHeightPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-flow-col auto-cols-fr gap-2 pt-2 px-2">
+                  {currentChartBuckets.map((b) => (
                     <div
                       key={b.key}
                       onClick={() => setSelectedBucketKey(b.key)}
-                      className={`flex flex-col items-center justify-end h-full cursor-pointer rounded-t-lg px-1 transition-colors ${
-                        isSelected
-                          ? "bg-blue-100/60 ring-1 ring-blue-500/40"
-                          : "hover:bg-slate-100/70"
-                      }`}
-                      title={`${b.label}: Gidiş-Dönüş ~${b.roundTripRouteKm} km · Tek Yön ${b.oneWayKm} km · Sürüş Süresi: ~${b.totalDurationMin} dk`}
+                      className="text-center font-mono text-[10px] text-slate-600 truncate cursor-pointer"
                     >
-                      <div className="mb-1 text-center font-mono tabular-nums text-[10px] font-bold text-blue-900">
-                        {b.roundTripRouteKm}
-                        <span className="text-[9px] font-normal">km</span>
-                      </div>
-                      <div className="w-full max-w-[38px] flex items-end justify-center gap-1 h-full">
-                        <div
-                          className="flex-1 bg-blue-600 rounded-t-sm transition-all"
-                          style={{ height: `${rtHeightPct}%` }}
-                        />
-                        <div
-                          className="flex-1 bg-cyan-400 rounded-t-sm transition-all"
-                          style={{ height: `${owHeightPct}%` }}
-                        />
-                      </div>
+                      {b.shortLabel}
                     </div>
-                  );
-                })}
-              </div>
-
-              <div className="grid grid-flow-col auto-cols-fr gap-2 pt-2 px-2">
-                {currentChartBuckets.map((b) => (
-                  <div
-                    key={b.key}
-                    onClick={() => setSelectedBucketKey(b.key)}
-                    className="text-center font-mono text-[10px] text-slate-600 truncate cursor-pointer"
-                  >
-                    {b.shortLabel}
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -1250,6 +1322,14 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
               <span className="text-blue-800 font-bold">
                 Planlanan: {focusedBucket.plannedFiles}
               </span>
+              {focusedBucket.postponedFiles > 0 && (
+                <>
+                  <span>·</span>
+                  <span className="text-amber-800 font-bold">
+                    Ertelenen: {focusedBucket.postponedFiles}
+                  </span>
+                </>
+              )}
               <span>·</span>
               <span className="text-amber-800 font-bold">
                 Parsel: {focusedBucket.uniqueParcelCount}
@@ -1347,11 +1427,9 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                                 : "text-blue-700"
                             }`}
                           >
-                            {rec.status === "yapildi"
-                              ? "✓ Yapıldı"
-                              : rec.status === "ertelendi"
-                              ? "Ertelendi"
-                              : "Planlandı"}
+                            {rec.status === "yapildi" ? "✓ " : ""}
+                            {STATUS_LABELS[rec.status || "planlandi"] ||
+                              rec.status}
                           </span>
                           {rec.judgeName && (
                             <span className="ml-1.5 text-[11px] text-slate-500">
@@ -1520,6 +1598,9 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                   Planlanan
                 </th>
                 <th className="py-2.5 px-3 font-bold text-right">
+                  Ertelenen
+                </th>
+                <th className="py-2.5 px-3 font-bold text-right">
                   Parsel Sayısı
                 </th>
                 <th className="py-2.5 px-3 font-bold text-right">
@@ -1569,6 +1650,9 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                       <td className="py-2 px-3 text-right text-blue-700">
                         {b.plannedFiles}
                       </td>
+                      <td className="py-2 px-3 text-right text-amber-700">
+                        {b.postponedFiles}
+                      </td>
                       <td className="py-2 px-3 text-right font-bold text-amber-800">
                         {b.uniqueParcelCount}
                       </td>
@@ -1609,6 +1693,9 @@ export const StatisticsDashboardView: React.FC<StatisticsDashboardViewProps> = (
                 </td>
                 <td className="py-2.5 px-3 text-right text-blue-800">
                   {summaryTotals.plannedFiles}
+                </td>
+                <td className="py-2.5 px-3 text-right text-amber-800">
+                  {summaryTotals.postponedFiles}
                 </td>
                 <td className="py-2.5 px-3 text-right text-amber-800">
                   {summaryTotals.uniqueParcelCount}

@@ -27,6 +27,7 @@ import {
   FATSA_NEIGHBORHOODS,
 } from "../data/fatsaData";
 import {
+  normalizeMahalleKey,
   resolveTkgmMahalle,
   TKGM_MAHALLE_LIST,
 } from "../data/tkgmMahalleData";
@@ -36,6 +37,8 @@ import {
   formatDateTR,
   formatLongDateTR,
   calculateHaversineKm,
+  getLocalTodayIso,
+  isStaticOnlyHost,
   queryParcelBoundary,
 } from "../services/geoService";
 import { InteractiveMap } from "./InteractiveMap";
@@ -117,8 +120,8 @@ function getNextAvailableWorkDates(
 }
 
 function addMinutesToTime(baseTime: string, minutesToAdd: number): string {
-  const [hh, mm] = baseTime.split(":").map(Number);
-  const total = (hh || 13) * 60 + (mm || 0) + minutesToAdd;
+  const [hh, mm] = (baseTime || "13:00").split(":").map(Number);
+  const total = (Number.isFinite(hh) ? hh : 13) * 60 + (Number.isFinite(mm) ? mm : 0) + minutesToAdd;
   const nextH = String(Math.floor(total / 60) % 24).padStart(2, "0");
   const nextM = String(total % 60).padStart(2, "0");
   return `${nextH}:${nextM}`;
@@ -132,6 +135,7 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
   onAddRecordsBatch,
   onSwitchToAgenda,
 }) => {
+  const currentYear = new Date().getFullYear();
   // Tekli/Çoklu Ekleme Form State
   const [district, setDistrict] = useState<CourtDistrict>("Fatsa");
   const [neighborhood, setNeighborhood] = useState<string>("Ilıca Mahallesi");
@@ -270,7 +274,7 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
         id: `cand-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         esasNo:
           esasInput.trim() ||
-          `2026/${100 + candidates.length + 1} E.`,
+          `${currentYear}/${100 + candidates.length + 1} E.`,
         district,
         neighborhood: localN?.name || neighborhood.trim(),
         tkgmMahalleId: tkgmMah?.id,
@@ -306,6 +310,10 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
             : ""
         } rota havuzuna eklendi.`
       );
+    } catch {
+      setStatusBanner(
+        "Konum veya TKGM parsel verisi alınırken hata oluştu. Lütfen tekrar deneyiniz."
+      );
     } finally {
       setIsAddingItem(false);
     }
@@ -328,51 +336,69 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
       for (let idx = 0; idx < rawLines.length; idx++) {
         const line = rawLines[idx];
         const lower = line.toLocaleLowerCase("tr-TR");
+        const normLine = normalizeMahalleKey(line);
 
-        // 1. İlçe tespiti
-        let detectedDistrict: CourtDistrict = district;
+        // 1. İlçe tespiti (açıkça yazılmışsa öncelikli tutulur)
+        let explicitDistrict: CourtDistrict | null = null;
         if (lower.includes("çamaş") || lower.includes("camas")) {
-          detectedDistrict = "Çamaş";
+          explicitDistrict = "Çamaş";
         } else if (
           lower.includes("çatalpınar") ||
           lower.includes("catalpinar")
         ) {
-          detectedDistrict = "Çatalpınar";
+          explicitDistrict = "Çatalpınar";
         } else if (lower.includes("fatsa")) {
-          detectedDistrict = "Fatsa";
+          explicitDistrict = "Fatsa";
         }
+        let detectedDistrict: CourtDistrict = explicitDistrict || district;
 
-        // 2. Mahalle tespiti (FATSA_NEIGHBORHOODS veya TKGM_MAHALLE_LIST)
-        let matchedNeigh = FATSA_NEIGHBORHOODS.find((n) => {
-          const cleanName = n.name
-            .replace(/\s*\(.*?\)\s*/g, "")
-            .replace(/\s*Mahallesi/i, "")
-            .trim()
-            .toLocaleLowerCase("tr-TR");
-          return cleanName.length >= 3 && lower.includes(cleanName);
-        });
+        // 2. Mahalle tespiti (Türkçe ı/İ/ş/ğ uyumlu normalizeMahalleKey + açık ilçe önceliği)
+        const neighPool = explicitDistrict
+          ? FATSA_NEIGHBORHOODS.filter((n) => n.district === explicitDistrict)
+          : FATSA_NEIGHBORHOODS;
+        const tkgmPool = explicitDistrict
+          ? TKGM_MAHALLE_LIST.filter((m) => m.district === explicitDistrict)
+          : TKGM_MAHALLE_LIST;
 
-        let matchedTkgm = TKGM_MAHALLE_LIST.find((m) => {
-          const cleanM = m.text.trim().toLocaleLowerCase("tr-TR");
-          return cleanM.length >= 3 && lower.includes(cleanM);
-        });
+        let matchedNeigh = neighPool
+          .filter((n) => {
+            const cleanKey = normalizeMahalleKey(n.name);
+            return cleanKey.length >= 3 && normLine.includes(cleanKey);
+          })
+          .sort(
+            (a, b) =>
+              normalizeMahalleKey(b.name).length -
+              normalizeMahalleKey(a.name).length
+          )[0];
+
+        let matchedTkgm = tkgmPool
+          .filter((m) => {
+            const cleanKey = normalizeMahalleKey(m.text);
+            return cleanKey.length >= 3 && normLine.includes(cleanKey);
+          })
+          .sort(
+            (a, b) =>
+              normalizeMahalleKey(b.text).length -
+              normalizeMahalleKey(a.text).length
+          )[0];
 
         if (matchedNeigh) {
           detectedDistrict = matchedNeigh.district;
         } else if (matchedTkgm) {
           detectedDistrict = matchedTkgm.district;
+          const tkgmKey = normalizeMahalleKey(matchedTkgm.text);
           matchedNeigh = FATSA_NEIGHBORHOODS.find(
             (n) =>
               n.district === matchedTkgm!.district &&
-              n.name
-                .toLocaleLowerCase("tr-TR")
-                .startsWith(matchedTkgm!.text.toLocaleLowerCase("tr-TR"))
+              normalizeMahalleKey(n.name).startsWith(tkgmKey)
           );
         }
 
         const neighName =
           matchedNeigh?.name ||
-          (matchedTkgm ? `${matchedTkgm.text} Mahallesi` : line.split(/\d/)[0]?.trim() || "Merkez Mahallesi");
+          (matchedTkgm
+            ? `${matchedTkgm.text} Mahallesi`
+            : line.split(/\d/)[0]?.trim() || "Merkez Mahallesi");
 
         const tkgmResolved =
           matchedTkgm || resolveTkgmMahalle(detectedDistrict, neighName);
@@ -381,18 +407,20 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
         const esasMatch = line.match(/(20\d{2}\/\d+\s*(?:E\.?)?)/i);
         const extractedEsas = esasMatch
           ? esasMatch[1].trim()
-          : `2026/${200 + candidates.length + idx + 1} E.`;
+          : `${currentYear}/${200 + candidates.length + idx + 1} E.`;
 
-        // 4. Ada / Parsel tespiti (Örn: "101 ada 5 parsel" veya "101/5")
-        const withoutEsas = line.replace(/20\d{2}\/\d+\s*(?:E\.?)?/gi, " ");
+        // 4. Tarih, Esas ve Karar numaralarını maskeledikten sonra Ada / Parsel tespiti
+        const maskedLine = line
+          .replace(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/g, " ")
+          .replace(/(?:19|20)\d{2}\s*\/\s*\d+\s*(?:[EK]\.?|Esas|Karar)?/gi, " ");
         let extractedAda: string | undefined;
         let extractedParsel: string | undefined;
 
-        const adaParselWordMatch = withoutEsas.match(
+        const adaParselWordMatch = maskedLine.match(
           /(\d+)\s*ada\s*(\d+(?:\s*,\s*\d+)*)\s*parsel/i
         );
-        const slashMatch = withoutEsas.match(/(\d+)\s*\/\s*(\d+)/);
-        const parselOnlyMatch = withoutEsas.match(/(\d+)\s*parsel/i);
+        const slashMatch = maskedLine.match(/(\d+)\s*\/\s*(\d+)/);
+        const parselOnlyMatch = maskedLine.match(/(\d+)\s*parsel/i);
 
         if (adaParselWordMatch) {
           extractedAda = adaParselWordMatch[1];
@@ -416,39 +444,48 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
         const pItems: ParcelItem[] = [];
 
         if (extractedAda && extractedParsel) {
-          const firstParsel = extractedParsel.split(",")[0].trim();
-          const res = await queryParcelBoundary({
-            district: detectedDistrict,
-            neighborhood: neighName,
-            tkgmMahalleId: tkgmResolved?.id,
-            baseLat,
-            baseLng,
-            adaNo: extractedAda,
-            parselNo: firstParsel,
-            keepExactCenter: false,
-          });
-          finalLat = res.centerLat;
-          finalLng = res.centerLng;
-          poly = res.polygon.length >= 3 ? res.polygon : undefined;
-          areaM2 = res.areaM2;
-          nitelikStr = res.nitelik;
-          sourceType = res.source;
-          pItems.push({
-            id: `bulk-p-${Date.now()}-${idx}`,
-            mahalleId: res.mahalleId || tkgmResolved?.id,
-            neighborhood: neighName,
-            adaNo: extractedAda,
-            parselNo: firstParsel,
-            nitelik: res.nitelik,
-            yuzolcumuM2: res.areaM2,
-            paftaNo: res.paftaNo,
-            centerLat: res.centerLat,
-            centerLng: res.centerLng,
-            polygon: poly,
-            source: res.source,
-          });
+          const parselTokens = extractedParsel
+            .split(",")
+            .map((p) => p.trim())
+            .filter(Boolean);
+          for (let pIdx = 0; pIdx < parselTokens.length; pIdx++) {
+            const pNo = parselTokens[pIdx];
+            const res = await queryParcelBoundary({
+              district: detectedDistrict,
+              neighborhood: neighName,
+              tkgmMahalleId: tkgmResolved?.id,
+              baseLat,
+              baseLng,
+              adaNo: extractedAda,
+              parselNo: pNo,
+              keepExactCenter: false,
+            });
+            const curPoly = res.polygon.length >= 3 ? res.polygon : undefined;
+            if (pIdx === 0) {
+              finalLat = res.centerLat;
+              finalLng = res.centerLng;
+              poly = curPoly;
+              nitelikStr = res.nitelik;
+              sourceType = res.source;
+            }
+            areaM2 = (areaM2 || 0) + (res.areaM2 || 0);
+            pItems.push({
+              id: `bulk-p-${Date.now()}-${idx}-${pIdx}`,
+              mahalleId: res.mahalleId || tkgmResolved?.id,
+              neighborhood: neighName,
+              adaNo: extractedAda,
+              parselNo: pNo,
+              nitelik: res.nitelik,
+              yuzolcumuM2: res.areaM2,
+              paftaNo: res.paftaNo,
+              centerLat: res.centerLat,
+              centerLng: res.centerLng,
+              polygon: curPoly,
+              source: res.source,
+            });
+          }
+          if (areaM2 === 0) areaM2 = undefined;
         }
-
 
         const osrm = await calculateOSRMRoute([
           { lat: FATSA_COURTHOUSE.lat, lng: FATSA_COURTHOUSE.lng },
@@ -482,6 +519,10 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
       setStatusBanner(
         `✓ Metindeki ${addedItems.length} adet mahalle/parsel çözümlenerek rota havuzuna eklendi.`
       );
+    } catch {
+      setStatusBanner(
+        "Toplu metin çözümlenirken bir hata oluştu. Satır biçimini kontrol ederek tekrar deneyiniz."
+      );
     } finally {
       setIsAddingItem(false);
     }
@@ -494,7 +535,7 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
     const tkgmMah = resolveTkgmMahalle(n.district, n.name);
     const newItem: RouteCandidateItem = {
       id: `cand-quick-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      esasNo: `2026/${100 + candidates.length + 1} E.`,
+      esasNo: `${currentYear}/${100 + candidates.length + 1} E.`,
       district: n.district,
       neighborhood: n.name,
       tkgmMahalleId: tkgmMah?.id,
@@ -537,15 +578,29 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
       }
     }
 
-    // 2. Mevcut kayıtlı keşif günlerini analiz et
+    // 2. Mevcut kayıtlı aktif (ileri tarihli ve planlanan) keşif günlerini analiz et
+    const todayIso = getLocalTodayIso();
     const activeExisting = existingInspections.filter(
-      (r) => r.status !== "iptal_edildi" && r.status !== "yapildi"
+      (r) =>
+        Boolean(r.date) &&
+        r.date >= todayIso &&
+        r.status !== "iptal_edildi" &&
+        r.status !== "yapildi" &&
+        r.status !== "ertelendi" &&
+        r.status !== "zapt_bekliyor"
     );
     const existingByDate = new Map<string, InspectionRecord[]>();
     for (const rec of activeExisting) {
       const list = existingByDate.get(rec.date) || [];
       list.push(rec);
       existingByDate.set(rec.date, list);
+    }
+
+    const sortedExistingDates = Array.from(existingByDate.entries()).sort(
+      ([dA], [dB]) => dA.localeCompare(dB)
+    );
+    for (const [, list] of sortedExistingDates) {
+      list.sort((a, b) => (a.time || "").localeCompare(b.time || ""));
     }
 
     const usedDates = new Set<string>(Array.from(existingByDate.keys()));
@@ -555,16 +610,24 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
     );
     let newDateCursor = 0;
 
+    // Aynı gün üzerinde birden fazla kümenin çakışmasını ve maxStopsPerDay aşımını önle
+    const claimedCountByDate = new Map<string, number>();
+    const claimedLastTimeByDate = new Map<string, string>();
+    const claimedLastCoordsByDate = new Map<string, { lat: number; lng: number }>();
+
     return rawGroups.map((group, gIdx) => {
-      // Fatsa Adliyesi'ne en yakından en uzağa doğru (veya komşu zinciriyle) sırala
+      // Fatsa Adliyesi'ne en yakından en uzağa doğru sırala
       const sorted = [...group].sort((a, b) => a.distanceKm - b.distanceKm);
 
-      // Bu koridorla eşleşen mevcut bir keşif günü var mı?
+      // Bu koridorla eşleşen gelecekte müsait bir keşif günü var mı?
       let matchedExistingDate: string | null = null;
       let matchedExistingRecords: InspectionRecord[] = [];
 
-      for (const [extDate, extRecords] of existingByDate.entries()) {
-        if (extRecords.length + sorted.length > maxStopsPerDay + 1) continue;
+      for (const [extDate, extRecords] of sortedExistingDates) {
+        const alreadyClaimed = claimedCountByDate.get(extDate) || 0;
+        if (extRecords.length + alreadyClaimed + sorted.length > maxStopsPerDay) {
+          continue;
+        }
         const hasNearbyOrSameCorridor = extRecords.some((er) => {
           if (er.corridor === sorted[0].corridor) return true;
           const dist = calculateHaversineKm(
@@ -577,9 +640,7 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
         });
         if (hasNearbyOrSameCorridor) {
           matchedExistingDate = extDate;
-          matchedExistingRecords = extRecords.sort((a, b) =>
-            a.time.localeCompare(b.time)
-          );
+          matchedExistingRecords = extRecords;
           break;
         }
       }
@@ -587,11 +648,14 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
       const assignedDate =
         matchedExistingDate ||
         availableNewDates[newDateCursor++] ||
-        new Date().toISOString().split("T")[0];
+        todayIso;
 
-      // Başlangıç saatini belirle (Mevcut günle birleşiyorsa son keşiften 45 dk sonrası, yeni günse baseStartTime)
+      // Başlangıç saatini belirle (önceki kümelerden veya mevcut günden 45 dk sonrası)
       let startClock = baseStartTime || "13:00";
-      if (matchedExistingRecords.length > 0) {
+      const prevClaimedTime = claimedLastTimeByDate.get(assignedDate);
+      if (prevClaimedTime) {
+        startClock = addMinutesToTime(prevClaimedTime, 45);
+      } else if (matchedExistingRecords.length > 0) {
         const lastExistingTime =
           matchedExistingRecords[matchedExistingRecords.length - 1].time ||
           "13:00";
@@ -600,12 +664,19 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
 
       let prevLat = FATSA_COURTHOUSE.lat;
       let prevLng = FATSA_COURTHOUSE.lng;
-      if (matchedExistingRecords.length > 0) {
+      const prevClaimedCoords = claimedLastCoordsByDate.get(assignedDate);
+      if (prevClaimedCoords) {
+        prevLat = prevClaimedCoords.lat;
+        prevLng = prevClaimedCoords.lng;
+      } else if (matchedExistingRecords.length > 0) {
         const lastRec =
           matchedExistingRecords[matchedExistingRecords.length - 1];
         prevLat = lastRec.lat;
         prevLng = lastRec.lng;
       }
+
+      const alreadyOnDateCount =
+        matchedExistingRecords.length + (claimedCountByDate.get(assignedDate) || 0);
 
       const orderedStops = sorted.map((stop, sIdx) => {
         const legStraight = calculateHaversineKm(
@@ -615,7 +686,7 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
           stop.lng
         );
         const legRoadKm =
-          sIdx === 0 && matchedExistingRecords.length === 0
+          sIdx === 0 && !prevClaimedCoords && matchedExistingRecords.length === 0
             ? stop.distanceKm
             : Number((legStraight * 1.35).toFixed(1));
         prevLat = stop.lat;
@@ -623,26 +694,44 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
 
         return {
           ...stop,
-          stopOrder: matchedExistingRecords.length + sIdx + 1,
+          stopOrder: alreadyOnDateCount + sIdx + 1,
           recommendedTime: addMinutesToTime(startClock, sIdx * 45),
           legDistanceKm: legRoadKm,
         };
       });
 
+      if (orderedStops.length > 0) {
+        const lastStop = orderedStops[orderedStops.length - 1];
+        claimedCountByDate.set(
+          assignedDate,
+          (claimedCountByDate.get(assignedDate) || 0) + orderedStops.length
+        );
+        claimedLastTimeByDate.set(assignedDate, lastStop.recommendedTime);
+        claimedLastCoordsByDate.set(assignedDate, {
+          lat: lastStop.lat,
+          lng: lastStop.lng,
+        });
+      }
+
+      // Gerçek gidiş-dönüş tasarruf hesabı: ayrı ayrı gidiş-dönüş vs birleştirilmiş zincir rota
       const standaloneRoundTripKm = Number(
-        sorted.reduce((acc, s) => acc + s.distanceKm * 2, 0).toFixed(1)
+        sorted.reduce((acc, s) => acc + (Number(s.distanceKm) || 0) * 2, 0).toFixed(1)
       );
-      const maxDist = Math.max(...sorted.map((s) => s.distanceKm), 0);
-      const interLegs = orderedStops
-        .slice(1)
-        .reduce((acc, s) => acc + s.legDistanceKm, 0);
-      const optimizedRoundTripKm = Number((maxDist * 2 + interLegs).toFixed(1));
+      const lastStop = orderedStops[orderedStops.length - 1];
+      const returnLegKm = lastStop ? Number(lastStop.distanceKm) || 0 : 0;
+      const forwardChainKm = orderedStops.reduce(
+        (acc, s) => acc + (Number(s.legDistanceKm) || 0),
+        0
+      );
+      const optimizedRoundTripKm = Number(
+        (forwardChainKm + returnLegKm).toFixed(1)
+      );
       const savedKm = Math.max(
         0,
         Number((standaloneRoundTripKm - optimizedRoundTripKm).toFixed(1))
       );
       const totalDurationMin = Math.round(
-        Math.max(...sorted.map((s) => s.durationMin), 0) * 2 +
+        Math.max(...sorted.map((s) => Number(s.durationMin) || 0), 0) * 2 +
           orderedStops.length * 12
       );
 
@@ -750,6 +839,9 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
     setIsGeneratingAi(true);
 
     try {
+      if (isStaticOnlyHost()) {
+        throw new Error("Static host fallback");
+      }
       const payload = {
         candidates: candidates.map((c) => ({
           esasNo: c.esasNo,
@@ -791,13 +883,14 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
         body: JSON.stringify(payload),
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        if (data.summary) {
-          setAiSummaryText(data.summary);
-          setIsGeneratingAi(false);
-          return;
-        }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      if (data.summary) {
+        setAiSummaryText(data.summary);
+        setIsGeneratingAi(false);
+        return;
       }
       throw new Error("Local fallback");
     } catch {
@@ -837,7 +930,7 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
     }
   };
 
-  // Önerilen Gün Grubunu Keşif Listesine (Ajandaya) Aktarma
+  // Önerilen Gün Grubunu Keşif Listesine (Ajandaya) Aktarma (mükerrer kayıt oluşmaması için havuzdan çıkarır)
   const handleSaveClusterToInspections = (cluster: RecommendedDayCluster) => {
     const recordsToCreate: InspectionRecord[] = cluster.orderedStops.map(
       (stop, idx) => ({
@@ -879,10 +972,14 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
       })
     );
 
+    const savedIds = new Set(cluster.orderedStops.map((s) => s.id));
     onAddRecordsBatch(recordsToCreate);
-    setAddedClusterIds((prev) => new Set(prev).add(cluster.clusterId));
+    setCandidates((prev) => prev.filter((c) => !savedIds.has(c.id)));
+    setAddedClusterIds(new Set());
+    setSelectedClusterIdForMap(null);
+    setAiSummaryText(null);
     setStatusBanner(
-      `✓ ${cluster.formattedDate} günü için ${recordsToCreate.length} adet keşif dosyası Ajanda listenize kaydedildi!`
+      `✓ ${cluster.formattedDate} günü için ${recordsToCreate.length} adet keşif dosyası Ajanda listenize kaydedildi ve mükerrer kaydı önlemek için rota havuzundan çıkarıldı.`
     );
   };
 
@@ -893,11 +990,11 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
     if (remaining.length === 0) return;
 
     const allNewRecords: InspectionRecord[] = [];
-    const nextAdded = new Set(addedClusterIds);
+    const savedIds = new Set<string>();
 
     remaining.forEach((cluster, cIdx) => {
-      nextAdded.add(cluster.clusterId);
       cluster.orderedStops.forEach((stop, sIdx) => {
+        savedIds.add(stop.id);
         allNewRecords.push({
           id: `kesif-${Date.now()}-${cIdx}-${sIdx}-${Math.random()
             .toString(36)
@@ -939,9 +1036,12 @@ export const MultiRouteAdvisorView: React.FC<MultiRouteAdvisorViewProps> = ({
     });
 
     onAddRecordsBatch(allNewRecords);
-    setAddedClusterIds(nextAdded);
+    setCandidates((prev) => prev.filter((c) => !savedIds.has(c.id)));
+    setAddedClusterIds(new Set());
+    setSelectedClusterIdForMap(null);
+    setAiSummaryText(null);
     setStatusBanner(
-      `✓ Tüm önerilen plan (${allNewRecords.length} adet keşif dosyası) Ajanda ve Takvim listenize kaydedildi!`
+      `✓ Tüm önerilen plan (${allNewRecords.length} adet keşif dosyası) Ajanda ve Takvim listenize kaydedildi ve rota havuzu temizlendi.`
     );
   };
 

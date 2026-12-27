@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Calendar,
   CheckCircle2,
@@ -40,6 +40,7 @@ import {
   formatDateTR,
   formatLongDateTR,
   formatVehicleLabel,
+  getLocalTodayIso,
 } from "../services/geoService";
 import { STATUS_LABELS } from "../services/pdfService";
 import { renderWeatherIcon } from "./CalendarView";
@@ -63,6 +64,8 @@ interface ControlCenterHomeViewProps {
   hiddenWidgets: string[];
   onToggleWidgetVisibility: (widgetId: string) => void;
 }
+
+const WIDGET_ORDER_STORAGE_KEY = "fatsa_adliyesi_home_widget_order_v1";
 
 const DEFAULT_WIDGET_ORDER = [
   { id: "quick_actions", title: "Hızlı İşlem Merkezi" },
@@ -91,19 +94,39 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
   onToggleWidgetVisibility,
 }) => {
   const [showCustomizePanel, setShowCustomizePanel] = useState(false);
-  const [widgetOrder, setWidgetOrder] = useState<string[]>(() =>
-    DEFAULT_WIDGET_ORDER.map((w) => w.id)
+  const [widgetOrder, setWidgetOrder] = useState<string[]>(() => {
+    const defaultIds = DEFAULT_WIDGET_ORDER.map((w) => w.id);
+    try {
+      const saved = localStorage.getItem(WIDGET_ORDER_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter((id) => defaultIds.includes(id));
+          const missing = defaultIds.filter((id) => !valid.includes(id));
+          return [...valid, ...missing];
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return defaultIds;
+  });
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true
   );
-  const isOnline =
-    typeof navigator !== "undefined" ? navigator.onLine : true;
 
-  const todayIso = useMemo(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(
-      2,
-      "0"
-    )}-${String(now.getDate()).padStart(2, "0")}`;
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
   }, []);
+
+  const todayIso = getLocalTodayIso();
 
   const filteredRecords = useMemo(() => {
     if (selectedDistrict === "Tümü") return inspections;
@@ -114,7 +137,7 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
   const metrics = useMemo(() => {
     const todayRecords = filteredRecords
       .filter((r) => r.date === todayIso && r.status !== "iptal_edildi")
-      .sort((a, b) => a.time.localeCompare(b.time));
+      .sort((a, b) => (a.time || "").localeCompare(b.time || ""));
 
     const completedRecords = filteredRecords.filter(
       (r) => r.status === "yapildi"
@@ -126,7 +149,8 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
         st === "planlandi" ||
         st === "hazirlik" ||
         st === "yola_cikildi" ||
-        st === "kesif_basladi"
+        st === "kesif_basladi" ||
+        st === "zapt_bekliyor"
       );
     });
 
@@ -137,24 +161,28 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
     const upcomingRecords = filteredRecords
       .filter(
         (r) =>
-          r.date >= todayIso &&
+          Boolean(r.date) &&
+          r.date > todayIso &&
           r.status !== "iptal_edildi" &&
-          r.status !== "yapildi"
+          r.status !== "yapildi" &&
+          r.status !== "ertelendi" &&
+          r.status !== "zapt_bekliyor"
       )
       .sort((a, b) => {
-        const d = a.date.localeCompare(b.date);
-        return d !== 0 ? d : a.time.localeCompare(b.time);
+        const d = (a.date || "").localeCompare(b.date || "");
+        return d !== 0 ? d : (a.time || "").localeCompare(b.time || "");
       });
 
     const recentRecords = [...filteredRecords]
       .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))
       .slice(0, 5);
 
-    // Aynı mahallede veya 3 km yarıçapta farklı günlerde planlanmış yakın keşif önerileri
+    // Aynı mahallede farklı günlerde planlanmış yakın keşif önerileri
     const activePlanned = filteredRecords.filter(
       (r) =>
         (r.status || "planlandi") !== "yapildi" &&
-        r.status !== "iptal_edildi"
+        r.status !== "iptal_edildi" &&
+        r.status !== "zapt_bekliyor"
     );
     const byNeighborhood = new Map<string, InspectionRecord[]>();
     for (const rec of activePlanned) {
@@ -164,7 +192,6 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
       byNeighborhood.set(key, arr);
     }
     const nearbyGroups = Array.from(byNeighborhood.entries())
-      .filter(([, list]) => list.length >= 2)
       .map(([key, list]) => {
         const [district, neighborhood] = key.split("::");
         const uniqueDays = Array.from(new Set(list.map((r) => r.date))).sort();
@@ -176,6 +203,7 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
           records: list,
         };
       })
+      .filter((g) => g.uniqueDays.length >= 2)
       .sort((a, b) => b.count - a.count)
       .slice(0, 4);
 
@@ -190,12 +218,25 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
     };
   }, [filteredRecords, todayIso]);
 
-  const todayWeather = useMemo(() => {
+  const todayWeatherInfo = useMemo(() => {
     const firstToday = metrics.todayRecords[0];
-    if (firstToday && weatherMap[firstToday.id]) return weatherMap[firstToday.id];
+    if (firstToday && weatherMap[firstToday.id]) {
+      return {
+        weather: weatherMap[firstToday.id],
+        isFallback: false,
+        date: firstToday.date,
+        neighborhood: firstToday.neighborhood,
+      };
+    }
     const firstUpcoming = metrics.upcomingRecords[0];
-    if (firstUpcoming && weatherMap[firstUpcoming.id])
-      return weatherMap[firstUpcoming.id];
+    if (firstUpcoming && weatherMap[firstUpcoming.id]) {
+      return {
+        weather: weatherMap[firstUpcoming.id],
+        isFallback: true,
+        date: firstUpcoming.date,
+        neighborhood: firstUpcoming.neighborhood,
+      };
+    }
     return null;
   }, [metrics.todayRecords, metrics.upcomingRecords, weatherMap]);
 
@@ -209,6 +250,11 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
       const temp = copy[idx];
       copy[idx] = copy[target];
       copy[target] = temp;
+      try {
+        localStorage.setItem(WIDGET_ORDER_STORAGE_KEY, JSON.stringify(copy));
+      } catch {
+        // ignore storage errors
+      }
       return copy;
     });
   };
@@ -254,16 +300,19 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Hava Durumu Özeti */}
-            {todayWeather && (
+            {todayWeatherInfo && (
               <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
-                {renderWeatherIcon(todayWeather.condition, "h-4 w-4")}
+                {renderWeatherIcon(todayWeatherInfo.weather.condition, "h-4 w-4")}
                 <div>
                   <div className="font-bold text-slate-900 tabular-nums">
-                    {todayWeather.tempMax}° / {todayWeather.tempMin}°C ·{" "}
-                    {todayWeather.label}
+                    {todayWeatherInfo.weather.tempMax}° / {todayWeatherInfo.weather.tempMin}°C ·{" "}
+                    {todayWeatherInfo.weather.label}
                   </div>
                   <div className="text-[10px] text-slate-500">
-                    Yağış İhtimali: %{todayWeather.precipitationProb}
+                    {todayWeatherInfo.isFallback
+                      ? `${formatDateTR(todayWeatherInfo.date)} · ${todayWeatherInfo.neighborhood.replace(" Mahallesi", "")} · `
+                      : ""}
+                    Yağış: %{todayWeatherInfo.weather.precipitationProb}
                   </div>
                 </div>
               </div>
@@ -629,6 +678,18 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
                               <span className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
                                 {rec.district}
                               </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                  rec.status === "yapildi"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : rec.status === "ertelendi"
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-slate-200/80 text-slate-700"
+                                }`}
+                              >
+                                {STATUS_LABELS[rec.status || "planlandi"] ||
+                                  rec.status}
+                              </span>
                             </div>
                             <span className="font-mono text-[11px] font-semibold text-slate-600 tabular-nums">
                               {rec.distanceKm} km (~{rec.durationMin} dk)
@@ -643,14 +704,16 @@ export const ControlCenterHomeView: React.FC<ControlCenterHomeViewProps> = ({
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => onCompleteInspection(rec)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-[#16845B] px-2.5 py-1 text-[11px] font-bold text-white"
-                            >
-                              <CheckCircle2 className="h-3 w-3" />
-                              <span>Yapıldı İşaretle</span>
-                            </button>
+                            {rec.status !== "yapildi" && (
+                              <button
+                                type="button"
+                                onClick={() => onCompleteInspection(rec)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#16845B] px-2.5 py-1 text-[11px] font-bold text-white"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                <span>Yapıldı İşaretle</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => onOpenMediaModalForRecord(rec)}

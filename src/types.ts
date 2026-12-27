@@ -97,6 +97,8 @@ export interface InspectionVoiceNote {
   id: string;
   transcript: string;
   audioDataUrl?: string;
+  audioStorageKey?: string;
+  sizeBytes?: number;
   durationSec?: number;
   createdAt: string;
   author?: string;
@@ -105,6 +107,8 @@ export interface InspectionVoiceNote {
 export interface InspectionPhotoItem {
   id: string;
   dataUrl: string;
+  mediaStorageKey?: string;
+  sizeBytes?: number;
   caption: string;
   takenAt: string;
   includeInReport?: boolean;
@@ -167,6 +171,7 @@ export interface InspectionRecord {
   createdByTitle?: CourtUserTitle | string; // Ekleyen kişinin unvanı
   deviceType?: "pc" | "mobile" | "tablet"; // Ekleyen cihaz türü
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface RegisteredExpert {
@@ -177,6 +182,21 @@ export interface RegisteredExpert {
   phone?: string; // İsteğe bağlı telefon
   description: string; // Keşif zaptında bu bilirkişi seçildiğinde zapta otomatik atılacak açıklama metni
   createdAt: string;
+  updatedAt?: string;
+}
+
+export type SyncTombstoneMap = Record<string, string>;
+
+export interface CloudSyncBundle {
+  court?: string;
+  schemaVersion?: number;
+  updatedAt: string;
+  count: number;
+  records: InspectionRecord[];
+  deletedIds?: SyncTombstoneMap;
+  registeredExperts?: RegisteredExpert[];
+  deletedExpertIds?: SyncTombstoneMap;
+  staffSicils?: Record<string, string>;
 }
 
 export interface FatsaNeighborhood {

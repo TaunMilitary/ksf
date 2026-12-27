@@ -265,6 +265,31 @@ html.dark .text-red-700 {
   color: #EF7880 !important;
 }
 
+html.dark .bg-blue-50,
+html.dark .bg-blue-50\/80,
+html.dark .bg-blue-100 {
+  background-color: rgba(57, 127, 165, 0.16) !important;
+  border-color: rgba(112, 169, 203, 0.35) !important;
+}
+
+html.dark .text-blue-900,
+html.dark .text-blue-800,
+html.dark .text-blue-700 {
+  color: #70A9CB !important;
+}
+
+html.dark .bg-cyan-50,
+html.dark .bg-cyan-50\/80 {
+  background-color: rgba(34, 211, 238, 0.14) !important;
+  border-color: rgba(103, 232, 249, 0.35) !important;
+}
+
+html.dark .text-cyan-900,
+html.dark .text-cyan-800,
+html.dark .text-cyan-700 {
+  color: #67E8F9 !important;
+}
+
 /* Custom Leaflet styling for institutional clean look (Light & Dark) */
 .leaflet-container {
   font-family: var(--font-sans) !important;

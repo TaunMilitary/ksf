@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   X,
   Save,
@@ -55,15 +55,18 @@ import {
   queryParcelBoundary,
 } from "../services/geoService";
 import { STATUS_LABELS } from "../services/pdfService";
+import { STAFF_DEFAULT_SICIL_MAP } from "../services/wordMinutesService";
 
 interface EditInspectionModalProps {
   record: InspectionRecord | null;
+  staffSicils?: Record<string, string>;
   onClose: () => void;
   onSave: (updatedRecord: InspectionRecord) => void;
 }
 
 export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
   record,
+  staffSicils,
   onClose,
   onSave,
 }) => {
@@ -129,9 +132,13 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
     [number, number][] | undefined
   >(undefined);
   const [isRecalculatingRoute, setIsRecalculatingRoute] = useState(false);
+  const activeRecordIdRef = useRef<string | null>(null);
+  const nearbyReqIdRef = useRef<number>(0);
 
   // Kayıt açıldığında tüm mevcut değerleri doldur
   useEffect(() => {
+    activeRecordIdRef.current = record?.id || null;
+    nearbyReqIdRef.current += 1;
     if (!record) return;
     setEsasNo(record.esasNo || "");
     setDistrict(record.district || "Fatsa");
@@ -189,8 +196,10 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
     setNewNitelik("");
     setNewYuzolcumu("");
     setNewPaftaNo("");
+    setPastedText("");
     setTkgmMessage(null);
     setNearbySuggestions([]);
+    setIsLoadingNearby(false);
 
     setPlateNo(record.vehicleInfo?.plateNo || "");
     setBrandModel(record.vehicleInfo?.brandModel || "");
@@ -210,10 +219,19 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
     setJudgeName(record.judgeName || "");
     setClerkName(record.clerkName || "");
     setBailiffName(record.bailiffName || "");
-    setLat(record.lat || FATSA_COURTHOUSE.lat);
-    setLng(record.lng || FATSA_COURTHOUSE.lng);
-    setDistanceKm(record.distanceKm || 5);
-    setDurationMin(record.durationMin || 10);
+    setLat(record.lat ?? FATSA_COURTHOUSE.lat);
+    setLng(record.lng ?? FATSA_COURTHOUSE.lng);
+    setDistanceKm(
+      typeof record.distanceKm === "number" && Number.isFinite(record.distanceKm)
+        ? record.distanceKm
+        : 5
+    );
+    setDurationMin(
+      typeof record.durationMin === "number" &&
+        Number.isFinite(record.durationMin)
+        ? record.durationMin
+        : 10
+    );
     setRouteGeometry(record.routeGeometry);
   }, [record]);
 
@@ -229,15 +247,20 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
   const recalculateDistanceForCoords = async (
     targetLat: number,
     targetLng: number,
-    customParcels?: ParcelItem[],
-    customNeighborhood?: string
+    options?: {
+      overrideParcels?: ParcelItem[];
+      overrideNeighborhood?: string;
+      overrideDistrict?: CourtDistrict;
+    }
   ) => {
+    const reqRecordId = record.id;
     setIsRecalculatingRoute(true);
     try {
-      const activeParcels = customParcels ?? parcels;
-      const activeNeighborhood = customNeighborhood ?? neighborhood;
+      const activeParcels = options?.overrideParcels ?? parcels;
+      const activeNeighborhood = options?.overrideNeighborhood ?? neighborhood;
+      const activeDistrict = options?.overrideDistrict ?? district;
       const stops = extractRecordLocationStops({
-        district,
+        district: activeDistrict,
         neighborhood: activeNeighborhood,
         lat: targetLat,
         lng: targetLng,
@@ -262,11 +285,14 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
       }
 
       const res = await calculateOSRMRoute(waypoints);
+      if (activeRecordIdRef.current !== reqRecordId) return;
       setDistanceKm(res.distanceKm);
       setDurationMin(res.durationMin);
       setRouteGeometry(res.geometry);
     } finally {
-      setIsRecalculatingRoute(false);
+      if (activeRecordIdRef.current === reqRecordId) {
+        setIsRecalculatingRoute(false);
+      }
     }
   };
 
@@ -288,11 +314,25 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
 
   // Mevcut listedeki bir parseli sil (Örn: yanlışlıkla eklenen 137/1 parselini tek tıkla siler)
   const handleDeleteParcelAtIndex = (idx: number) => {
-    setParcels((prev) => prev.filter((_, i) => i !== idx));
+    const nextList = parcels.filter((_, i) => i !== idx);
+    setParcels(nextList);
+    if (nextList.length > 0 && nextList[0].centerLat && nextList[0].centerLng) {
+      setLat(nextList[0].centerLat);
+      setLng(nextList[0].centerLng);
+      recalculateDistanceForCoords(
+        nextList[0].centerLat,
+        nextList[0].centerLng,
+        { overrideParcels: nextList }
+      );
+    } else if (nextList.length === 0) {
+      recalculateDistanceForCoords(lat, lng, { overrideParcels: [] });
+    }
   };
 
   // Mevcut listedeki bir parselin üzerine yeni bir Bağımsız Bölüm satırı ekle (Aynı Ada/Parsel ve TKGM sınırını korur)
   const handleAddAnotherBbToParcelAtIndex = (idx: number) => {
+    const targetInfo = parcels[idx];
+    if (!targetInfo) return;
     setParcels((prev) => {
       const source = prev[idx];
       if (!source) return prev;
@@ -306,7 +346,7 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
       return next;
     });
     setTkgmMessage(
-      `✓ ${parcels[idx]?.adaNo} Ada / ${parcels[idx]?.parselNo} Parsel için yeni bağımsız bölüm satırı eklendi. Bağımsız Bölüm No kutusuna numarasını yazabilirsiniz.`
+      `✓ ${targetInfo.adaNo} Ada / ${targetInfo.parselNo} Parsel için yeni bağımsız bölüm satırı eklendi. Bağımsız Bölüm No kutusuna numarasını yazabilirsiniz.`
     );
   };
 
@@ -314,12 +354,14 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
   const handleRefreshParcelFromTkgm = async (idx: number) => {
     const target = parcels[idx];
     if (!target || !target.parselNo.trim()) return;
+    const reqRecordId = record.id;
+    const targetId = target.id;
     setUpdatingParcelIdx(idx);
     setTkgmMessage(null);
     try {
       const targetMahalleName = target.neighborhood?.trim() || neighborhood;
       const targetMahalleId =
-         resolveTkgmMahalle(district, targetMahalleName)?.id ||
+        resolveTkgmMahalle(district, targetMahalleName)?.id ||
         target.mahalleId ||
         tkgmMahalleId;
 
@@ -333,6 +375,8 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         parselNo: target.parselNo.trim(),
         keepExactCenter: false,
       });
+
+      if (activeRecordIdRef.current !== reqRecordId) return;
 
       const updatedParcelItem: ParcelItem = {
         ...target,
@@ -350,10 +394,15 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         source: res.source,
       };
 
-      const nextList = parcels.map((item, i) =>
-        i === idx ? updatedParcelItem : item
-      );
-      setParcels(nextList);
+      let nextListSnapshot: ParcelItem[] = [];
+      setParcels((prev) => {
+        const matchIdx = prev.findIndex((item) => item.id === targetId);
+        const replaceIdx = matchIdx >= 0 ? matchIdx : idx;
+        nextListSnapshot = prev.map((item, i) =>
+          i === replaceIdx ? updatedParcelItem : item
+        );
+        return nextListSnapshot;
+      });
 
       if (idx === 0 && res.centerLat && res.centerLng) {
         setLat(res.centerLat);
@@ -362,8 +411,15 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
       recalculateDistanceForCoords(
         idx === 0 && res.centerLat ? res.centerLat : lat,
         idx === 0 && res.centerLng ? res.centerLng : lng,
-        nextList,
-        neighborhood
+        {
+          overrideParcels:
+            nextListSnapshot.length > 0
+              ? nextListSnapshot
+              : parcels.map((item, i) =>
+                  i === idx ? updatedParcelItem : item
+                ),
+          overrideNeighborhood: neighborhood,
+        }
       );
 
       setTkgmMessage(
@@ -373,7 +429,9 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
           )} m²) TKGM verisi güncellendi.`
       );
     } finally {
-      setUpdatingParcelIdx(null);
+      if (activeRecordIdRef.current === reqRecordId) {
+        setUpdatingParcelIdx(null);
+      }
     }
   };
 
@@ -385,6 +443,7 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
       return;
     }
     const cleanAda = newAdaNo.trim() || "0";
+    const reqRecordId = record.id;
 
     setIsQueryingTkgm(true);
     setTkgmMessage(null);
@@ -402,6 +461,8 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         yuzolcumuM2: manualArea,
         keepExactCenter: false,
       });
+
+      if (activeRecordIdRef.current !== reqRecordId) return;
 
       const resolvedMah = res.mahalleId || tkgmMahalleId;
       const bbTokens = expandBagimsizBolumTokens(newBagimsizBolumNo);
@@ -427,26 +488,24 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         source: res.source,
       }));
 
-      let nextParcelsSnapshot: ParcelItem[] = [];
-      setParcels((prev) => {
-        const copy = [...prev];
-        for (const newItem of newItems) {
-          const existsIdx = copy.findIndex(
-            (p) =>
-              (p.neighborhood || "") === (newItem.neighborhood || "") &&
-              p.adaNo === newItem.adaNo &&
-              p.parselNo === newItem.parselNo &&
-              (p.bagimsizBolumNo || "") === (newItem.bagimsizBolumNo || "")
-          );
-          if (existsIdx >= 0) {
-            copy[existsIdx] = newItem;
-          } else {
-            copy.push(newItem);
-          }
+      // nextParcels dizisini setParcels dışında oluştur (React 19 ertelenmiş updater uyumu)
+      const nextParcels = [...parcels];
+      for (const newItem of newItems) {
+        const existsIdx = nextParcels.findIndex(
+          (p) =>
+            (p.neighborhood || "").trim().toLocaleLowerCase("tr-TR") ===
+              (newItem.neighborhood || "").trim().toLocaleLowerCase("tr-TR") &&
+            p.adaNo === newItem.adaNo &&
+            p.parselNo === newItem.parselNo &&
+            (p.bagimsizBolumNo || "") === (newItem.bagimsizBolumNo || "")
+        );
+        if (existsIdx >= 0) {
+          nextParcels[existsIdx] = newItem;
+        } else {
+          nextParcels.push(newItem);
         }
-        nextParcelsSnapshot = copy;
-        return copy;
-      });
+      }
+      setParcels(nextParcels);
 
       const firstNew = newItems[0];
       const nextPrimaryLat =
@@ -457,17 +516,14 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         setLat(res.centerLat);
         setLng(res.centerLng);
       }
-      recalculateDistanceForCoords(
-        nextPrimaryLat,
-        nextPrimaryLng,
-        nextParcelsSnapshot.length > 0
-          ? nextParcelsSnapshot
-          : [...parcels, ...newItems],
-        neighborhood
-      );
+      recalculateDistanceForCoords(nextPrimaryLat, nextPrimaryLng, {
+        overrideParcels: nextParcels,
+        overrideNeighborhood: neighborhood,
+      });
 
       // Yakındaki komşu parselleri de öner
       if (resolvedMah) {
+        const thisNearbyReq = ++nearbyReqIdRef.current;
         setIsLoadingNearby(true);
         fetchNearbyTkgmParcels({
           district,
@@ -480,8 +536,25 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
           polygon: res.polygon,
           excludeParcelKeys: [`${res.adaNo}/${res.parselNo}`],
         })
-          .then((sugs) => setNearbySuggestions(sugs))
-          .finally(() => setIsLoadingNearby(false));
+          .then((sugs) => {
+            if (
+              activeRecordIdRef.current === reqRecordId &&
+              nearbyReqIdRef.current === thisNearbyReq
+            ) {
+              setNearbySuggestions(sugs);
+            }
+          })
+          .catch(() => {
+            // komşu parsel önerileri isteğe bağlıdır
+          })
+          .finally(() => {
+            if (
+              activeRecordIdRef.current === reqRecordId &&
+              nearbyReqIdRef.current === thisNearbyReq
+            ) {
+              setIsLoadingNearby(false);
+            }
+          });
       }
 
       setNewParselNo("");
@@ -500,13 +573,16 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
             } (${formatAreaM2(firstNew.yuzolcumuM2 || 0)} m²) dosyaya eklendi.`
       );
     } finally {
-      setIsQueryingTkgm(false);
+      if (activeRecordIdRef.current === reqRecordId) {
+        setIsQueryingTkgm(false);
+      }
     }
   };
 
   // Kopyalanıp yapıştırılan yazıdan tespit edilen Mahalle, Ada ve Parselleri düzenleme penceresine otomatik ekle
   const handleExtractFromPastedInModal = async () => {
     if (!pastedText.trim()) return;
+    const reqRecordId = record.id;
     const parsed = parsePastedParcelText(pastedText, district, neighborhood);
     if (parsed.parcels.length === 0) {
       if (parsed.detectedNeighborhood) {
@@ -540,6 +616,7 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
           parselNo: cand.parselNo,
           keepExactCenter: false,
         });
+        if (activeRecordIdRef.current !== reqRecordId) return;
         const finalMahName = res.mahalleAd
           ? res.mahalleAd.toLocaleLowerCase("tr-TR").includes("mahalle")
             ? res.mahalleAd
@@ -564,12 +641,13 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         });
       }
 
-      if (addedList.length > 0) {
+      if (addedList.length > 0 && activeRecordIdRef.current === reqRecordId) {
         const merged = [...parcels];
         for (const item of addedList) {
           const idx = merged.findIndex(
             (p) =>
-              (p.neighborhood || "") === (item.neighborhood || "") &&
+              (p.neighborhood || "").trim().toLocaleLowerCase("tr-TR") ===
+                (item.neighborhood || "").trim().toLocaleLowerCase("tr-TR") &&
               p.adaNo === item.adaNo &&
               p.parselNo === item.parselNo &&
               (p.bagimsizBolumNo || "") === (item.bagimsizBolumNo || "")
@@ -586,12 +664,10 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         if (first?.centerLat && first?.centerLng) {
           setLat(first.centerLat);
           setLng(first.centerLng);
-          recalculateDistanceForCoords(
-            first.centerLat,
-            first.centerLng,
-            merged,
-            neighborhood
-          );
+          recalculateDistanceForCoords(first.centerLat, first.centerLng, {
+            overrideParcels: merged,
+            overrideNeighborhood: neighborhood,
+          });
         }
         setTkgmMessage(
           `✓ Yapıştırılan metinden ${addedList.length} adet parsel (${addedList
@@ -600,7 +676,9 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         );
       }
     } finally {
-      setIsExtractingPasted(false);
+      if (activeRecordIdRef.current === reqRecordId) {
+        setIsExtractingPasted(false);
+      }
     }
   };
 
@@ -633,10 +711,35 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
     e.preventDefault();
     if (!esasNo.trim() || !neighborhood.trim() || !date || !time) return;
 
-    // Eğer kullanıcı "Yeni Parsel Ekle" kutusuna bir Parsel No yazıp "+" butonuna basmadan direkt Kaydet'e bastıysa onu da koru (Sadece newParselNo doluysa!)
-    const finalParcels = [...parcels].filter(
+    const trimmedNeighborhood = neighborhood.trim();
+
+    // Eğer kullanıcı "Yeni Parsel Ekle" kutusuna bir Parsel No yazıp "+" butonuna basmadan direkt Kaydet'e bastıysa onu da koru
+    let finalParcels = [...parcels].filter(
       (p) => p.parselNo && p.parselNo.trim().length > 0
     );
+
+    // Tek mahalleli kayıtta üst mahalle alanı değiştirildiyse parselin mahalle adını da senkronize et
+    if (subjectType === "tasinmaz" && finalParcels.length > 0) {
+      const originalUniqueMahs = new Set(
+        finalParcels
+          .map((p) => (p.neighborhood || "").trim().toLocaleLowerCase("tr-TR"))
+          .filter(Boolean)
+      );
+      const recordOrigMahLower = (record.neighborhood || "")
+        .trim()
+        .toLocaleLowerCase("tr-TR");
+      if (
+        originalUniqueMahs.size <= 1 &&
+        trimmedNeighborhood.toLocaleLowerCase("tr-TR") !== recordOrigMahLower
+      ) {
+        finalParcels = finalParcels.map((p) => ({
+          ...p,
+          neighborhood: trimmedNeighborhood,
+          mahalleId: tkgmMahalleId || p.mahalleId,
+        }));
+      }
+    }
+
     if (subjectType === "tasinmaz" && newParselNo.trim()) {
       const cleanAda = newAdaNo.trim() || "0";
       const cleanParsel = newParselNo.trim();
@@ -648,6 +751,10 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
       for (const cleanBb of effectiveBbs) {
         const alreadyExists = finalParcels.some(
           (p) =>
+            (p.neighborhood || trimmedNeighborhood)
+              .trim()
+              .toLocaleLowerCase("tr-TR") ===
+              trimmedNeighborhood.toLocaleLowerCase("tr-TR") &&
             p.adaNo === cleanAda &&
             p.parselNo === cleanParsel &&
             (p.bagimsizBolumNo || "") === (cleanBb || "")
@@ -658,7 +765,7 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
               cleanBb ? `-bb${cleanBb}` : ""
             }`,
             mahalleId: tkgmMahalleId,
-            neighborhood: neighborhood.trim(),
+            neighborhood: trimmedNeighborhood,
             adaNo: cleanAda,
             parselNo: cleanParsel,
             bagimsizBolumNo: cleanBb,
@@ -675,22 +782,61 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
     }
 
     const primaryParcel = finalParcels[0];
-    const totalArea = computeUniqueParcelAreaSum(finalParcels);
 
-    // Dosyada birden fazla mahalle varsa tüm mahalleleri birleştirerek kaydet
-    const uniqueNeighborhoods =
-      subjectType === "tasinmaz"
-        ? getRecordUniqueNeighborhoods({
-            neighborhood: neighborhood.trim(),
-            parcels: finalParcels,
-          })
-        : getRecordUniqueNeighborhoods({
-            neighborhood: neighborhood.trim(),
-          });
+    // Dosyada birden fazla mahalle varsa tüm mahalleleri silinenleri geri getirmeden finalParcels üzerinden birleştir
     const combinedNeighborhood =
-      uniqueNeighborhoods.length > 0
-        ? uniqueNeighborhoods.join(" / ")
-        : neighborhood.trim();
+      subjectType === "tasinmaz" && finalParcels.length > 0
+        ? Array.from(
+            new Set(
+              finalParcels
+                .map((p) => (p.neighborhood || "").trim())
+                .filter(Boolean)
+            )
+          ).join(" / ") || trimmedNeighborhood
+        : getRecordUniqueNeighborhoods({
+            neighborhood: trimmedNeighborhood,
+          }).join(" / ") || trimmedNeighborhood;
+
+    const totalArea = computeUniqueParcelAreaSum(
+      finalParcels,
+      combinedNeighborhood
+    );
+
+    const nextJudgeName = judgeName.trim();
+    const nextClerkName = clerkName.trim();
+    const nextBailiffName = bailiffName.trim();
+    const nextExpertsText = expertsText.trim();
+
+    const judgeChanged = nextJudgeName !== (record.judgeName || "").trim();
+    const clerkChanged = nextClerkName !== (record.clerkName || "").trim();
+    const bailiffChanged =
+      nextBailiffName !== (record.bailiffName || "").trim();
+    const expertsChanged = nextExpertsText !== (record.experts || "").trim();
+
+    const nextJudgeSicil = judgeChanged
+      ? nextJudgeName
+        ? staffSicils?.[nextJudgeName] ||
+          STAFF_DEFAULT_SICIL_MAP[nextJudgeName] ||
+          undefined
+        : undefined
+      : record.judgeSicilNo;
+    const nextClerkSicil = clerkChanged
+      ? nextClerkName
+        ? staffSicils?.[nextClerkName] ||
+          STAFF_DEFAULT_SICIL_MAP[nextClerkName] ||
+          undefined
+        : undefined
+      : record.clerkSicilNo;
+    const nextBailiffSicil = bailiffChanged
+      ? nextBailiffName
+        ? staffSicils?.[nextBailiffName] ||
+          STAFF_DEFAULT_SICIL_MAP[nextBailiffName] ||
+          undefined
+        : undefined
+      : record.bailiffSicilNo;
+
+    const parsedDistanceKm = Number(distanceKm);
+    const parsedDurationMin = Number(durationMin);
 
     const updatedRecord: InspectionRecord = {
       ...record,
@@ -703,12 +849,16 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
       time,
       caseType,
       status,
-      judgeName: judgeName.trim() || undefined,
-      clerkName: clerkName.trim() || undefined,
-      bailiffName: bailiffName.trim() || undefined,
+      judgeName: nextJudgeName || undefined,
+      judgeSicilNo: nextJudgeSicil,
+      clerkName: nextClerkName || undefined,
+      clerkSicilNo: nextClerkSicil,
+      bailiffName: nextBailiffName || undefined,
+      bailiffSicilNo: nextBailiffSicil,
+      assignedExpertIds: expertsChanged ? undefined : record.assignedExpertIds,
       subjectType,
       addressDetail: addressDetail.trim() || undefined,
-      experts: expertsText.trim(),
+      experts: nextExpertsText,
       notes: notes.trim(),
       createdBy: createdBy.trim() || record.createdBy,
       lat:
@@ -719,15 +869,20 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
         subjectType === "tasinmaz" && primaryParcel?.centerLng
           ? primaryParcel.centerLng
           : lng,
-      distanceKm: Number(distanceKm) || record.distanceKm,
-      durationMin: Number(durationMin) || record.durationMin,
+      distanceKm:
+        Number.isFinite(parsedDistanceKm) && parsedDistanceKm >= 0
+          ? parsedDistanceKm
+          : record.distanceKm,
+      durationMin:
+        Number.isFinite(parsedDurationMin) && parsedDurationMin >= 0
+          ? parsedDurationMin
+          : record.durationMin,
       routeGeometry,
     };
 
     if (subjectType === "arac") {
       updatedRecord.vehicleInfo = {
-        plateNo:
-          plateNo.trim().toLocaleUpperCase("tr-TR") || "52 AG 001",
+        plateNo: plateNo.trim().toLocaleUpperCase("tr-TR"),
         brandModel: brandModel.trim() || undefined,
         vehicleType: vehicleType.trim() || undefined,
         chassisOrEngineNo: chassisNo.trim() || undefined,
@@ -827,7 +982,10 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
                     setCorridor(firstN.corridor);
                     setLat(firstN.lat);
                     setLng(firstN.lng);
-                    recalculateDistanceForCoords(firstN.lat, firstN.lng);
+                    recalculateDistanceForCoords(firstN.lat, firstN.lng, {
+                      overrideDistrict: nextD,
+                      overrideNeighborhood: firstN.name,
+                    });
                   }
                 }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 focus:border-emerald-600 focus:outline-none"
@@ -1124,7 +1282,11 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
                       setLng(localCoord.lng);
                       recalculateDistanceForCoords(
                         localCoord.lat,
-                        localCoord.lng
+                        localCoord.lng,
+                        {
+                          overrideDistrict: found.district,
+                          overrideNeighborhood: `${found.text} Mahallesi`,
+                        }
                       );
                     }
                   }
@@ -1229,7 +1391,7 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
                             </label>
                             <input
                               type="text"
-                              value={p.neighborhood || neighborhood}
+                              value={p.neighborhood ?? neighborhood}
                               onChange={(e) =>
                                 handleUpdateParcelField(
                                   idx,
@@ -1521,14 +1683,24 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {nearbySuggestions.map((sug) => {
+                          const sugMah = (sug.neighborhood || neighborhood)
+                            .trim()
+                            .toLocaleLowerCase("tr-TR");
                           const added = parcels.some(
                             (p) =>
+                              (p.neighborhood || neighborhood)
+                                .trim()
+                                .toLocaleLowerCase("tr-TR") === sugMah &&
                               p.adaNo === sug.adaNo &&
-                              p.parselNo === sug.parselNo
+                              p.parselNo === sug.parselNo &&
+                              (p.bagimsizBolumNo || "") ===
+                                (sug.bagimsizBolumNo || "")
                           );
                           return (
                             <button
-                              key={`${sug.adaNo}-${sug.parselNo}`}
+                              key={`${sugMah}-${sug.adaNo}-${sug.parselNo}-${
+                                sug.bagimsizBolumNo || ""
+                              }`}
                               type="button"
                               disabled={added}
                               onClick={() =>
@@ -1618,8 +1790,11 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
                             await recalculateDistanceForCoords(
                               geo.lat,
                               geo.lng,
-                              [],
-                              geo.matchedNeighborhood || neighborhood
+                              {
+                                overrideParcels: [],
+                                overrideNeighborhood:
+                                  geo.matchedNeighborhood || neighborhood,
+                              }
                             );
                           } finally {
                             setIsGeocodingAddress(false);
@@ -1808,19 +1983,25 @@ export const EditInspectionModal: React.FC<EditInspectionModalProps> = ({
           </div>
 
           {/* 6. Satır: Mevki / Açık Adres, Keşfi Ekleyen Kişi ve Mesafe */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div>
-              <label className="block text-xs font-bold text-slate-800 mb-1">
-                Mevki / Açık Adres Açıklaması
-              </label>
-              <input
-                type="text"
-                value={addressDetail}
-                onChange={(e) => setAddressDetail(e.target.value)}
-                placeholder="Örn: Köy içi mevkii..."
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
-              />
-            </div>
+          <div
+            className={`grid grid-cols-1 gap-3 ${
+              subjectType === "adres" ? "sm:grid-cols-2" : "sm:grid-cols-3"
+            }`}
+          >
+            {subjectType !== "adres" && (
+              <div>
+                <label className="block text-xs font-bold text-slate-800 mb-1">
+                  Mevki / Açık Adres Açıklaması
+                </label>
+                <input
+                  type="text"
+                  value={addressDetail}
+                  onChange={(e) => setAddressDetail(e.target.value)}
+                  placeholder="Örn: Köy içi mevkii..."
+                  className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-bold text-slate-800 mb-1">

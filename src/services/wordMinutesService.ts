@@ -16,41 +16,36 @@ export const EXPERT_DIRECTORY_TITLES: string[] = [
   "Diğer Teknik Bilirkişi",
 ];
 
-// Mahkeme personeli varsayılan sicil numaraları (Ekteki şablondan birebir alınmıştır)
-export const STAFF_DEFAULT_SICIL_MAP: Record<string, string> = {
-  "Kadir SAĞLAM": "267550",
-  "Mehmet AKIN": "186472",
-  "Mahsuni BAŞBAYDAR": "",
-  "Ebru YILMAZ": "231993",
-};
+// Mahkeme personeli varsayılan sicil eşleştirmeleri (KVKK gereği açık kaynak kodda sicil tutulmaz; kullanıcı yerel/özel bulut üzerinden tanımlar)
+export const STAFF_DEFAULT_SICIL_MAP: Record<string, string> = {};
 
-// Ekteki örnek keşif zaptında yer alan mahkeme bilirkişileri (Varsayılan başlangıç rehberi)
+// Keşif zaptı bilirkişi rehberi için anonim örnek şablonlar (gerçek kişisel veri içermez)
 export const DEFAULT_REGISTERED_EXPERTS: RegisteredExpert[] = [
   {
-    id: "exp-kenan-yildiz",
+    id: "exp-template-fen",
     title: "Fen Bilirkişisi",
-    fullName: "Kenan YILDIZ",
-    sicilNo: "16294",
+    fullName: "Fen Bilirkişisi (Şablon)",
+    sicilNo: "",
     description:
-      "Fen Bilirkişisi Kenan YILDIZ: 16294 Sicil Numaralı, 56698381242 T.C. Kimlik numaralı, Mehmet ve Ümmehan oğlu, 28.12.1964 Fatsa doğumlu, Fatsa nüfusuna kayıtlı olup, halen Fatsa Kadastro Birimi’nde Harita-Kadastro Teknisyeni olarak görev yapar. Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı.",
+      "Fen Bilirkişisi ....................: .......... Sicil Numaralı, .................... T.C. Kimlik numaralı, .......... ve .......... oğlu/kızı, ../../.... doğumlu, halen ilgili kadastro biriminde / serbest olarak görev yapar. Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı.",
     createdAt: "2026-01-01T09:00:00.000Z",
   },
   {
-    id: "exp-serhan-turan",
+    id: "exp-template-ziraat",
     title: "Ziraat Bilirkişisi",
-    fullName: "Serhan TURAN",
-    sicilNo: "41923996834",
+    fullName: "Ziraat Bilirkişisi (Şablon)",
+    sicilNo: "",
     description:
-      "Ziraat Bilirkişisi Serhan TURAN: 41923996834 T.C. Kimlik numaralı, Necat ve Aynur oğlu, 02.07.1988 Trabzon doğumlu, halen Fatsa İlçe Tarım ve Orman Müdürlüğü’nde Ziraat Mühendisi olarak görev yapar. Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı.",
+      "Ziraat Bilirkişisi ....................: .......... Sicil Numaralı, .................... T.C. Kimlik numaralı, .......... ve .......... oğlu/kızı, ../../.... doğumlu, halen ziraat mühendisi olarak görev yapar. Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı.",
     createdAt: "2026-01-01T09:01:00.000Z",
   },
   {
-    id: "exp-baris-kirca",
+    id: "exp-template-insaat",
     title: "İnşaat Bilirkişisi",
-    fullName: "Barış KIRCA",
-    sicilNo: "16451",
+    fullName: "İnşaat Bilirkişisi (Şablon)",
+    sicilNo: "",
     description:
-      "İnşaat Bilirkişisi Barış KIRCA: 16451 sicil numaralı, 41527893874 T.C. Kimlik numaralı, Hicabi ve Şaziye oğlu, 19.07.1983 Ordu doğumlu, Ordu ili, Altınordu ilçesi, Alembey Mahallesi nüfusuna kayıtlı olup, halen Fatsa ilçesinde serbest inşaat mühendisi olarak görev yapar. Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı.",
+      "İnşaat Bilirkişisi ....................: .......... Sicil Numaralı, .................... T.C. Kimlik numaralı, .......... ve .......... oğlu/kızı, ../../.... doğumlu, halen inşaat mühendisi olarak görev yapar. Tarafları tanımaz, engel hali yok, yemini yaptırıldı. Yapacağı iş anlatıldı.",
     createdAt: "2026-01-01T09:02:00.000Z",
   },
 ];
@@ -284,12 +279,12 @@ export function generateAutomaticMinutesText(
               )
           )
           .join("\n")
-      : DEFAULT_REGISTERED_EXPERTS.map((exp) => exp.description).join("\n");
+      : "";
 
   const expertTitlesRow =
     selectedExperts.length > 0
       ? selectedExperts.map((e) => e.title).join("            ")
-      : "Fen Bilirkişisi            Ziraat Bilirkişisi            İnşaat Bilirkişisi";
+      : "....................";
 
   const observationGroups = buildGroupedParcelObservationGroups(record);
   const observationBlock = observationGroups
@@ -306,7 +301,7 @@ export function generateAutomaticMinutesText(
     `Açık keşfe başlandı.`,
     attendingPartiesText,
     `Bilirkişilerin kimliklerinin tespitine geçildi.`,
-    expertIdentityParagraphs,
+    ...(expertIdentityParagraphs ? [expertIdentityParagraphs] : []),
     `Dava konusu olan taşınmazlar bilirkişiler eşliğinde ayrı ayrı gezildi, incelendi. Bilirkişiler ölçümlerini yaptılar, notlarını alıp incelemelerini yaptılar. Kendilerine hangi hususta rapor verecekleri anlatıldı.`,
     `Bilirkişiler yukarıdaki kimlikleri ve yeminleri tahtında ayrı ayrı huzura alındı, soruldu:\nKeşif mahallini mahkeme heyeti ile birlikte gezdik, ölçümlerimizi yapıp notlarımızı aldık, tarafımıza süre verildiğinde ayrıntılı raporumuzu hazırlayıp, dosyaya ibraz edeceğiz dediler. Beyanları okundu. İmzaları alındı.`,
     expertTitlesRow,
@@ -320,11 +315,11 @@ export function generateAutomaticMinutesText(
  * Ekteki PDF şablonuna (2025/1335 Esas) %100 sadık kalarak Word (.doc) belgesi oluşturur.
  * - Üst başlık: T.C. / FATSA / 2.SULH HUKUK MAHKEMESİ
  * - SAYI : <DosyaNo> Esas ve sağda "KEŞİF ZAPTI"
- * - HAKİM : KADİR SAĞLAM 267550 / KATİP : MEHMET AKIN 186472 / Keş.Tar. : GG/AA/YYYY
+ * - HAKİM : <AD SOYAD> <SİCİL> / KATİP : <AD SOYAD> <SİCİL> / Keş.Tar. : GG/AA/YYYY
  * - Gövde paragrafları (1.25cm ilk satır girintili, Times New Roman 12pt, iki yana yaslı)
  * - Keşif heyeti gözleminde; Ordu İli, Fatsa İlçesi, ... Mahallesi ve alt alta ada/parsel listesi
  * - G.D. maddeleri (1, 2, 3, 4)
- * - En altta 3 sütunlu kenarlıklı imza tablosu (Hakim 267550 | Zabıt Katibi 186472 | Mübaşir 231993 / Ziraat Bilirkişisi | Fen Bilirkişisi | İnşaat Bilirkişisi / Davacı Vekili | Davalı Vekili)
+ * - En altta 3 sütunlu kenarlıklı imza tablosu (Hakim | Zabıt Katibi | Mübaşir / Bilirkişiler / Davacı Vekili | Davalı Vekili)
  * - Alt Bilgi (Footer): Sol tarafta "Fatsa 2. Sulh Hukuk Mahkemesi – <DosyaNo> Esas – Keşif Zaptı", sağ tarafta siyah kutu içinde sayfa numarası (1, 2...)
  */
 export function buildWordDocumentHtmlForInspections(
@@ -370,17 +365,11 @@ export function buildWordDocumentHtmlForInspections(
       const slashDate = formatDateSlashTR(record.date);
 
       const jSicil =
-        judgeSicilNo?.trim() ||
-        STAFF_DEFAULT_SICIL_MAP[judgeName.trim()] ||
-        "267550";
+        judgeSicilNo?.trim() || STAFF_DEFAULT_SICIL_MAP[judgeName.trim()] || "";
       const cSicil =
-        clerkSicilNo?.trim() ||
-        STAFF_DEFAULT_SICIL_MAP[clerkName.trim()] ||
-        "186472";
+        clerkSicilNo?.trim() || STAFF_DEFAULT_SICIL_MAP[clerkName.trim()] || "";
       const bSicil =
-        bailiffSicilNo?.trim() ||
-        STAFF_DEFAULT_SICIL_MAP[bailiffName.trim()] ||
-        "231993";
+        bailiffSicilNo?.trim() || STAFF_DEFAULT_SICIL_MAP[bailiffName.trim()] || "";
 
       const judgeUpperHeader = `${(judgeName || "KADİR SAĞLAM").toLocaleUpperCase(
         "tr-TR"
@@ -404,36 +393,44 @@ export function buildWordDocumentHtmlForInspections(
         record.experts
       );
 
-      const expertsToRender =
-        selectedExperts.length > 0
-          ? selectedExperts
-          : DEFAULT_REGISTERED_EXPERTS;
+      const expertsToRender = selectedExperts;
 
       const observationGroups = buildGroupedParcelObservationGroups(record);
 
       // Ara imza satırı (Fen Bilirkişisi   Ziraat Bilirkişisi   İnşaat Bilirkişisi)
-      const midSignatureCellsHtml = expertsToRender
-        .map(
-          (e) =>
-            `<td align="center" style="font-family:'Times New Roman',serif; font-size:12pt; padding:6pt 10pt;">${escapeHtml(
-              e.title
-            )}</td>`
-        )
-        .join("");
+      const midSignatureCellsHtml =
+        expertsToRender.length > 0
+          ? expertsToRender
+              .map(
+                (e) =>
+                  `<td align="center" style="font-family:'Times New Roman',serif; font-size:12pt; padding:6pt 10pt;">${escapeHtml(
+                    e.title
+                  )}</td>`
+              )
+              .join("")
+          : `<td align="center" style="font-family:'Times New Roman',serif; font-size:12pt; padding:6pt 10pt;">....................</td>`;
 
-      // Alt kenarlıklı imza tablosu 2. satır (Ziraat Bilirkişisi | Fen Bilirkişisi | İnşaat Bilirkişisi)
-      const bottomExpertCells: string[] = [];
-      for (let i = 0; i < Math.max(3, expertsToRender.length); i++) {
-        const exp = expertsToRender[i];
-        bottomExpertCells.push(
-          `<td width="33.3%" valign="top" align="center" style="border:1px solid #000000; padding:4pt 6pt 34pt 6pt; font-family:'Times New Roman',serif; font-size:12pt; color:#991b1b;">${
-            exp ? escapeHtml(exp.title) : "&nbsp;"
-          }</td>`
+      // Alt kenarlıklı imza tablosu bilirkişi satırları (3 sütunlu bloklar halinde tüm seçili bilirkişileri gösterir)
+      const bottomExpertRowChunks: string[] = [];
+      if (expertsToRender.length === 0) {
+        bottomExpertRowChunks.push(
+          `<tr><td width="33.3%" valign="top" align="center" style="border:1px solid #000000; padding:4pt 6pt 34pt 6pt; font-family:'Times New Roman',serif; font-size:12pt;">....................</td><td width="33.3%" valign="top" align="center" style="border:1px solid #000000; padding:4pt 6pt 34pt 6pt; font-family:'Times New Roman',serif; font-size:12pt;">....................</td><td width="33.3%" valign="top" align="center" style="border:1px solid #000000; padding:4pt 6pt 34pt 6pt; font-family:'Times New Roman',serif; font-size:12pt;">....................</td></tr>`
         );
+      } else {
+        for (let r = 0; r < expertsToRender.length; r += 3) {
+          const rowCells: string[] = [];
+          for (let c = 0; c < 3; c++) {
+            const exp = expertsToRender[r + c];
+            rowCells.push(
+              `<td width="33.3%" valign="top" align="center" style="border:1px solid #000000; padding:4pt 6pt 34pt 6pt; font-family:'Times New Roman',serif; font-size:12pt; color:#991b1b;">${
+                exp ? escapeHtml(exp.title) : "&nbsp;"
+              }</td>`
+            );
+          }
+          bottomExpertRowChunks.push(`<tr>${rowCells.join("")}</tr>`);
+        }
       }
-      const bottomExpertRowHtml = `<tr>${bottomExpertCells
-        .slice(0, 3)
-        .join("")}</tr>`;
+      const bottomExpertRowHtml = bottomExpertRowChunks.join("\n");
 
       // Eğer kullanıcı serbest metin modunda düzenleme yaptıysa onu, yapmadıysa birebir PDF şablonunu oluştur
       let bodySectionHtml = "";
@@ -644,6 +641,47 @@ export function buildWordDocumentHtmlForInspections(
             </td>
           </tr>
         </table>
+
+        ${(() => {
+          const reportPhotos = (record.photos || []).filter(
+            (p) => p.includeInReport !== false && p.dataUrl
+          );
+          if (reportPhotos.length === 0) return "";
+          const photoRows: string[] = [];
+          for (let i = 0; i < reportPhotos.length; i += 2) {
+            const pair = reportPhotos.slice(i, i + 2);
+            const cells = pair
+              .map(
+                (ph) => `
+              <td width="50%" valign="top" align="center" style="border: 1px solid #334155; padding: 8pt;">
+                <img src="${escapeHtml(ph.dataUrl)}" width="250" style="max-width: 250pt; max-height: 185pt;" alt="${escapeHtml(ph.caption)}" />
+                <div style="font-family: 'Times New Roman', serif; font-size: 10pt; font-weight: bold; margin-top: 5pt;">
+                  ${escapeHtml(ph.caption)}
+                </div>
+                <div style="font-family: 'Times New Roman', serif; font-size: 8.5pt; color: #475569; margin-top: 2pt;">
+                  ${escapeHtml(ph.takenAt || "")}
+                </div>
+              </td>`
+              )
+              .join("");
+            const filler =
+              pair.length === 1
+                ? `<td width="50%" style="border: 1px solid #334155; padding: 8pt;">&nbsp;</td>`
+                : "";
+            photoRows.push(`<tr>${cells}${filler}</tr>`);
+          }
+          return `
+        <br clear="all" style="page-break-before: always;" />
+        <div style="text-align: center; font-family: 'Times New Roman', serif; font-size: 12pt; font-weight: bold; margin-bottom: 10pt;">
+          EK: KEŞİF MAHALLİ SAHA FOTOĞRAFLARI
+        </div>
+        <div style="text-align: center; font-family: 'Times New Roman', serif; font-size: 10.5pt; color: #334155; margin-bottom: 10pt;">
+          ${escapeHtml(esasFormatted)} · ${escapeHtml(record.district)} / ${escapeHtml(record.neighborhood)} (${reportPhotos.length} Adet Fotoğraf)
+        </div>
+        <table width="100%" cellspacing="0" cellpadding="6" style="border-collapse: collapse; border: 1px solid #334155;">
+          ${photoRows.join("")}
+        </table>`;
+        })()}
 
         <!-- WORD NATIVE ALT BİLGİ (FOOTER) & SİYAH KUTULU SAYFA NUMARASI -->
         <div style="mso-element:footer" id="f${sNum}">

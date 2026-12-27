@@ -525,8 +525,9 @@ kurumsal, net ve maddeler halinde Türkçe olarak yaz.`;
 
       collectDir("");
 
-      // 5. Get latest commit SHA on defaultBranch
+      // 5. Get latest commit SHA and base tree SHA on defaultBranch (preserves pre-existing files like kesif_veritabani.json)
       let latestCommitSha = "";
+      let baseTreeSha = "";
       const refRes = await fetch(
         `https://api.github.com/repos/${owner}/${cleanRepo}/git/ref/heads/${defaultBranch}`,
         { headers: ghHeaders }
@@ -534,6 +535,18 @@ kurumsal, net ve maddeler halinde Türkçe olarak yaz.`;
       if (refRes.ok) {
         const refData = (await refRes.json()) as { object?: { sha?: string } };
         latestCommitSha = refData.object?.sha || "";
+        if (latestCommitSha) {
+          const commitRes = await fetch(
+            `https://api.github.com/repos/${owner}/${cleanRepo}/git/commits/${latestCommitSha}`,
+            { headers: ghHeaders }
+          );
+          if (commitRes.ok) {
+            const commitData = (await commitRes.json()) as {
+              tree?: { sha?: string };
+            };
+            baseTreeSha = commitData.tree?.sha || "";
+          }
+        }
       }
 
       // 6. Create Git Blobs in parallel for larger files (>30KB) so POST /git/trees is fast and never hits GitHub inline payload size limits
@@ -575,12 +588,20 @@ kurumsal, net ve maddeler halinde Türkçe olarak yaz.`;
           (f) => includeWorkflows || !f.path.startsWith(".github/")
         );
 
+      const buildTreePayload = (includeWorkflows: boolean) => {
+        const body: Record<string, unknown> = {
+          tree: buildTreeItems(includeWorkflows),
+        };
+        if (baseTreeSha) body.base_tree = baseTreeSha;
+        return JSON.stringify(body);
+      };
+
       let createTreeRes = await fetch(
         `https://api.github.com/repos/${owner}/${cleanRepo}/git/trees`,
         {
           method: "POST",
           headers: ghHeaders,
-          body: JSON.stringify({ tree: buildTreeItems(true) }),
+          body: buildTreePayload(true),
         }
       );
 
@@ -594,7 +615,7 @@ kurumsal, net ve maddeler halinde Türkçe olarak yaz.`;
           {
             method: "POST",
             headers: ghHeaders,
-            body: JSON.stringify({ tree: buildTreeItems(false) }),
+            body: buildTreePayload(false),
           }
         );
         if (!createTreeRes.ok) {
@@ -644,7 +665,7 @@ kurumsal, net ve maddeler halinde Türkçe olarak yaz.`;
           {
             method: "POST",
             headers: ghHeaders,
-            body: JSON.stringify({ tree: buildTreeItems(false) }),
+            body: buildTreePayload(false),
           }
         );
         if (fallbackTreeRes.ok) {
