@@ -24,11 +24,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify GitHub Pages static bundle integrity
+      - name: Verify committed GitHub Pages static bundle integrity
         run: |
           echo "Verifying Fatsa Sulh Hukuk Kesif Planlayici static bundle for GitHub Pages..."
           test -f index.html && echo "✓ index.html present"
           test -f standalone-bundle.js && echo "✓ standalone-bundle.js present"
           test -f standalone-bundle.css && echo "✓ standalone-bundle.css present"
           test -f .nojekyll && echo "✓ .nojekyll present"
-          echo "All static assets verified for direct GitHub Pages branch deployment."
+          diff -q standalone-bundle.js public/standalone-bundle.js && echo "✓ JS bundle parity verified"
+          diff -q standalone-bundle.css public/standalone-bundle.css && echo "✓ CSS bundle parity verified"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies & verify TypeScript + production build
+        run: |
+          npm install --no-package-lock
+          npm run lint
+          npm run build
+          diff -q standalone-bundle.js public/standalone-bundle.js
+          diff -q standalone-bundle.css public/standalone-bundle.css
